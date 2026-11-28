@@ -1,7 +1,7 @@
 plugins { id 'com.android.application' }
 
 // Package the same built assets as the desktop console, with an early native-shell marker.
-def consolePublic = rootProject.file('../public')
+def consolePublic = rootProject.file('../web/public')
 def consoleFiles = ['index.html', 'style.css', 'app.js', 'gsap.min.js']
 def consoleLicenses = rootProject.file('../vendor-licenses')
 def prepareConsoleAssets = tasks.register('prepareConsoleAssets', Sync) {
