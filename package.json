@@ -1,0 +1,39 @@
+{
+  "name": "dsh-remote-console",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node backend.mjs",
+    "start:managed": "node backend.mjs --managed",
+    "test": "npm run check:web && node backend.test.mjs && node pi-client.test.mjs && node engine-router.test.mjs && node session-index.test.mjs && node stream-replay.test.mjs && node session-status.test.mjs && node scheduler.test.mjs && node app.test.mjs && node image.test.mjs && node commands.test.mjs && node jobs.test.mjs && node workspaces.test.mjs && node organize.test.mjs && node children.test.mjs && node files.test.mjs && node board.test.mjs",
+    "build:web": "node scripts/build-web.mjs",
+    "check:web": "node scripts/build-web.mjs --check",
+    "test:markdown": "node browser-markdown.mjs",
+    "test:math": "node browser-math.mjs",
+    "test:activity": "node browser-activity.mjs",
+    "test:child-access": "node browser-child-access.mjs",
+    "test:stream-performance": "node browser-stream-performance.mjs",
+    "test:resume": "node browser-resume.mjs",
+    "test:activity-inbox": "node browser-activity-inbox.mjs",
+    "test:chat-status": "node browser-chat-status.mjs",
+    "test:global-lifecycle": "node browser-global-lifecycle.mjs",
+    "test:pi-console": "node browser-pi-console.mjs",
+    "verify:pi": "node verify-pi-e2e.mjs"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "0.84.4",
+    "dompurify": "3.4.18",
+    "gsap": "3.14.2",
+    "katex": "0.19.1",
+    "marked": "18.2.1",
+    "ws": "8.22.0"
+  },
+  "devDependencies": {
+    "@fontsource-variable/outfit": "5.3.0",
+    "playwright-core": "1.65.1"
+  }
+}

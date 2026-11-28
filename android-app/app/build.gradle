@@ -1,0 +1,50 @@
+plugins { id 'com.android.application' }
+
+// Package the same built assets as the desktop console, with an early native-shell marker.
+def consolePublic = rootProject.file('../public')
+def consoleFiles = ['index.html', 'style.css', 'app.js', 'gsap.min.js']
+def consoleLicenses = rootProject.file('../vendor-licenses')
+def prepareConsoleAssets = tasks.register('prepareConsoleAssets', Sync) {
+    into layout.buildDirectory.dir('generated/console-assets')
+    inputs.files(consoleFiles.collect { new File(consolePublic, it) })
+    filteringCharset = 'UTF-8'
+    from(consolePublic) {
+        include consoleFiles
+        filesMatching('index.html') {
+            filter { line -> line.replace('<html lang="zh-CN">', '<html lang="zh-CN" data-native-shell="android">') }
+        }
+        into 'console'
+    }
+    from(consoleLicenses) { into 'console/licenses' }
+    doFirst {
+        consoleFiles.each { name ->
+            if (!new File(consolePublic, name).isFile()) throw new GradleException("Missing console asset: ${name}. Run npm run build:web from the repository root.")
+        }
+        if (!new File(consolePublic, 'index.html').getText('UTF-8').contains('<html lang="zh-CN">')) {
+            throw new GradleException('The console HTML is missing the root tag used to mark the Android shell.')
+        }
+    }
+}
+
+android {
+    namespace 'com.dsh.remote'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.dsh.remote'
+        minSdk 26
+        targetSdk 35
+        versionCode 12
+        versionName '1.11'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+android.sourceSets.main.assets.srcDir(layout.buildDirectory.dir('generated/console-assets'))
+tasks.named('preBuild').configure { dependsOn prepareConsoleAssets }
+
+dependencies {
+    implementation 'com.github.mwiede:jsch:0.2.24'
+}

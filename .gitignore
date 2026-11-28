@@ -1,0 +1,41 @@
+# Dependencies and local configuration
+node_modules/
+.env
+.env.*
+!.env.example
+!.env.sample
+*.keystore
+*.jks
+*.key
+*.pem
+
+# Android SDK, Gradle and build outputs
+/tools/
+/android-app/.gradle/
+/android-app/.kotlin/
+/android-app/local.properties
+/android-app/build/
+/android-app/app/build/
+*.apk
+*.aab
+
+# Local test state, diagnostics and generated deliverables
+/.test-home/
+/artifacts/
+/delivery/
+/diag-*.mjs
+*.log
+/browser-*-1280.png
+/browser-*-390.png
+/browser-*-320.png
+/browser-activity-*.png
+/design-*.png
+/frontend-test-result.txt
+/test-results/
+/playwright-report/
+
+# Editor and OS files
+/.idea/
+/.vscode/
+Thumbs.db
+.DS_Store
