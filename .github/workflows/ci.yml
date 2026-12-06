@@ -69,14 +69,14 @@ jobs:
           tar -xzf artifacts/Qibridge-backend.tar.gz -C "$staging"
           cd "$staging"
           npm ci --omit=dev --ignore-scripts
-          QIBRIDGE_CONFIG_DIR="$staging/state" PORT=18787 node server/backend.mjs --instances-only >backend.log 2>&1 &
+          LOCALAPPDATA="$staging/state" PORT=18787 PUBLIC_PORT=18787 node server/backend.mjs --instances-only >backend.log 2>&1 &
           backend_pid=$!
           trap 'kill "$backend_pid" 2>/dev/null || true' EXIT
-          if ! curl --silent --show-error --fail --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:18787/api/ping; then
+          if ! curl --noproxy "*" --silent --show-error --fail --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:18787/api/ping; then
             cat backend.log >&2
             exit 1
           fi
-          curl --silent --show-error --fail http://127.0.0.1:18787/instances/ > /dev/null
+          curl --noproxy "*" --silent --show-error --fail http://127.0.0.1:18787/instances/ > /dev/null
       - uses: actions/upload-artifact@v4
         with:
           name: qibridge-${{ github.sha }}
