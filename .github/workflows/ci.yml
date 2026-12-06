@@ -64,7 +64,7 @@ jobs:
         with:
           gradle-version: '8.9'
           cache-read-only: true
-      - run: gradle -p android-app --no-daemon :app:lintDebug :app:assembleDebug
+      - run: gradle -p android-app --no-daemon -PuseUpstreamRepositories=true :app:lintDebug :app:assembleDebug
       - name: Verify and package matched artifacts
         shell: bash
         run: |
