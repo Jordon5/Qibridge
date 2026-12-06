@@ -1,10 +1,10 @@
-name: CI and delivery packages
+name: Qibridge CI and delivery
 
 on:
   push:
-    branches: [main]
+    branches: [develop, main]
   pull_request:
-    branches: [main]
+    branches: [develop, main]
   workflow_dispatch:
 
 permissions:
@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   test:
@@ -31,6 +31,8 @@ jobs:
 
   package:
     needs: test
+    env:
+      RELEASE_BRANCH: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -65,6 +67,9 @@ jobs:
           gradle-version: '8.9'
           cache-read-only: true
       - run: gradle -p android-app --no-daemon -PuseUpstreamRepositories=true :app:lintDebug :app:assembleDebug
+      - name: Build the release candidate
+        if: env.RELEASE_BRANCH == 'true'
+        run: gradle -p android-app --no-daemon -PuseUpstreamRepositories=true :app:lintRelease :app:assembleRelease
       - name: Verify and package matched artifacts
         shell: bash
         run: |
@@ -74,7 +79,14 @@ jobs:
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
           unzip -p "$apk" assets/console/app.js | cmp - web/public/app.js
           tar -czf artifacts/Qibridge-backend.tar.gz README.md package.json package-lock.json server web/public docs vendor-licenses
-          (cd artifacts && sha256sum Qibridge-Android-ci-debug.apk Qibridge-backend.tar.gz > SHA256SUMS)
+          if [[ "$RELEASE_BRANCH" == true ]]; then
+            candidate=artifacts/Qibridge-Android-release-unsigned.apk
+            cp android-app/app/build/outputs/apk/release/app-release-unsigned.apk "$candidate"
+            unzip -p "$candidate" assets/console/app.js | cmp - web/public/app.js
+            "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$candidate" | awk '/^package:/ { print }' > artifacts/ANDROID-VERSION.txt
+          fi
+          printf '%s\n' "$GITHUB_SHA" > artifacts/SOURCE-COMMIT.txt
+          (cd artifacts && sha256sum *.apk Qibridge-backend.tar.gz *.txt > SHA256SUMS)
       - name: Smoke test the extracted backend
         shell: bash
         run: |
@@ -90,9 +102,19 @@ jobs:
             exit 1
           fi
           curl --noproxy "*" --silent --show-error --fail http://127.0.0.1:18787/instances/ > /dev/null
-      - uses: actions/upload-artifact@v4
+      - name: Upload development packages
+        if: github.ref == 'refs/heads/develop' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
         with:
-          name: qibridge-${{ github.sha }}
+          name: qibridge-dev-${{ github.sha }}
           path: artifacts/
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
+      - name: Upload release candidates
+        if: env.RELEASE_BRANCH == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: qibridge-release-candidate-${{ github.sha }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30

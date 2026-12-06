@@ -37,9 +37,15 @@ npm run start:managed
 
 ## GitHub Actions
 
-发往 `main` 的提交、以 `main` 为目标的 PR，以及在 Actions 页面手动运行 **CI and delivery packages**，均从锁文件安装依赖并运行 `npm test`。测试通过后，流水线执行 Android lint 和构建，验签并比对 APK 内的 Web 资源，再从解包后的后端归档启动服务并检查实例管理入口。
+日常改动通过 PR 合入 `develop`。准备发布时，从 `develop` 向 `main` 发起 PR。补丁直接进入 `main` 后，应合回 `develop`。
 
-在成功运行的 Artifacts 区域可下载配套 APK、后端归档和 SHA-256 校验文件，保留 14 天。CI APK 使用运行环境的调试签名，适合测试安装。升级已有安装需使用其原签名构建的包。流程将产物保存到 Actions，正式发布和设备部署仍按各自流程进行。
+| 触发方式 | 自动检查 | 交付产物 |
+| --- | --- | --- |
+| PR 指向 `develop` 或 `main` | `npm test`、Android debug lint 和构建、APK 验签、后端解包启动检查 | — |
+| 推送到 `develop` 或在该分支手动运行 | 同上 | `qibridge-dev-<提交>`，包含调试 APK、后端归档、提交号和 SHA-256 校验文件，保留 7 天 |
+| 推送到 `main` 或在该分支手动运行 | 同上，加做 release lint、构建和 APK 资源比对 | `qibridge-release-candidate-<提交>`，额外包含未签名 release APK 和 Android 版本信息，保留 30 天 |
+
+从对应运行的 **Artifacts** 下载产物。已有安装的覆盖升级需要沿用原签名。发布候选的 release APK 需使用发布所需的签名在受信环境签署，再生成最终校验文件。GitHub Releases 发布和设备部署由维护者手动执行。
 
 ## Windows 服务端包
 
