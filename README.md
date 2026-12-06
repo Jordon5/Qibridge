@@ -21,7 +21,7 @@ npm run build:web
 npm run start:managed
 ```
 
-托管模式默认在 `127.0.0.1:3080` 启动 DSH Web，并在 `127.0.0.1:8787` 启动栖桥。Windows 上安装依赖并构建后，也可以双击 [`start-console.cmd`](start-console.cmd) 启动。若已有 DSH Web 实例，按[服务端配置](docs/BACKEND.md)设置 `DSH_URL` 和 `DSH_TOKEN` 后运行 `npm start`。
+托管模式默认在 `127.0.0.1:3080` 启动 DSH Web，并在 `127.0.0.1:8787` 启动栖桥。Windows 上安装依赖并构建后，也可以双击 [`start-console.cmd`](start-console.cmd) 启动。电脑端也可运行 `npm start -- --instances-only`，在「DSH 实例管理」中保存多个已运行实例。需要配置一个供 Android 和浏览器共用的默认实例时，按[服务端配置](docs/BACKEND.md)设置 `DSH_URL` 和 `DSH_TOKEN` 后运行 `npm start`。
 
 在服务端打开 `http://127.0.0.1:8787`。页面出现会话列表或空列表，说明栖桥已能读取会话。托管模式的终端会在 DSH 启动就绪后输出 `DSH ready`。pi 随 npm 依赖安装，模型配置见 [pi 接入说明](docs/PI.md)。
 
@@ -41,7 +41,7 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8787:127.0.0.1:8787 user@server.
 
 ### Android 客户端
 
-按 [Android 构建说明](android-app/README.md) 生成 APK 并安装到客户端设备。打开栖桥，填写 SSH 主机、端口（默认 `22`）、用户名、密码和控制台端口（默认 `8787`）。登录成功后选择 DSH 或 pi，即可打开聊天页。Android 的页面随 APK 安装，会话数据通过 SSH 隧道加载。
+按 [Android 构建说明](docs/ANDROID.md) 生成 APK 并安装到客户端设备。打开栖桥，填写 SSH 主机、端口（默认 `22`）、用户名、密码和控制台端口（默认 `8787`）。登录成功后选择 DSH 或 pi，即可打开聊天页。Android 的页面随 APK 安装，会话数据通过 SSH 隧道加载。
 
 ## 端口与排查
 
@@ -66,6 +66,6 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8787:127.0.0.1:8787 user@server.
 | [`docs/`](docs/) | 配置、部署补充和能力说明 |
 | [`vendor-licenses/`](vendor-licenses/) | 随 Web 和 Android 资源分发的第三方许可证 |
 
-在仓库根目录运行 `npm test`，它会校验生成的网页资源并运行模拟服务回归。开发、构建及 Windows 打包见[开发说明](docs/DEVELOPMENT.md)。
+在仓库根目录运行 `npm test`，它会校验生成的网页资源并运行模拟服务回归。环境准备、开发、构建、打包和两设备验收见[开发文档目录](docs/README.md)。
 
 通过 [GitHub Issues](https://github.com/Jordon5/Qibridge/issues) 提交问题，或在 [项目看板](https://github.com/users/Jordon5/projects/3) 查看进度。

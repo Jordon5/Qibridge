@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>DSH 实例管理 · 栖桥</title>
+  <link rel="stylesheet" href="./manager.css">
+  <script src="./manager.js" defer></script>
+</head>
+<body>
+  <header class="top"><a class="brand" href="/instances/"><span aria-hidden="true">栖</span>栖桥</a></header>
+  <main>
+    <header class="intro">
+      <div><h1>DSH 实例管理</h1><p>连接运行栖桥的电脑可以访问的 DSH Web。每个实例在独立的工作台打开。</p></div>
+      <button class="primary" id="add-instance" type="button" disabled>添加实例</button>
+    </header>
+    <section class="panel entry-panel" id="last-session-panel" aria-label="上次会话" hidden>
+      <div><h2>上次会话</h2><p id="last-session-status" class="feedback" role="status"></p></div>
+      <div class="row-buttons"><a class="open" id="last-session-link" target="_blank" rel="noopener" hidden>继续上次会话</a><button id="last-session-retry" type="button" hidden>重试</button></div>
+    </section>
+    <section class="panel" aria-labelledby="instances-heading">
+      <header class="list-heading"><h2 id="instances-heading">实例列表</h2><span id="instance-count" hidden></span></header>
+      <p class="feedback" id="page-status" role="status">正在读取配置…</p>
+      <div class="row" id="instance-retry-row" hidden><button type="button" id="instance-retry">重新读取实例</button></div>
+      <ul id="instance-list" aria-labelledby="instances-heading">
+        <li class="row" id="default-instance-panel" hidden>
+          <div><strong class="row-name">默认实例</strong><p class="hint" id="default-instance-description"></p></div>
+          <div class="row-buttons"><a class="open" id="default-console" href="/" target="_blank" rel="noopener">默认工作台 ↗</a></div>
+        </li>
+      </ul>
+    </section>
+    <p class="note">另行启动的 DSH Web 可通过「添加实例」接入，直接粘贴启动链接即可。令牌保存在运行栖桥的电脑上。</p>
+  </main>
+  <dialog id="instance-dialog" aria-labelledby="instance-heading">
+    <form id="instance-form">
+      <h2 id="instance-heading">添加实例</h2>
+      <label for="instance-name">实例名称</label>
+      <input id="instance-name" maxlength="80" placeholder="例如：开发环境" required autofocus>
+      <label for="instance-url">DSH Web URL</label>
+      <input id="instance-url" type="url" maxlength="12288" placeholder="https://dsh.example.com/" autocomplete="off" spellcheck="false" required>
+      <label for="instance-token">启动令牌</label>
+      <input id="instance-token" type="password" maxlength="4096" autocomplete="new-password" spellcheck="false" aria-describedby="token-hint">
+      <p class="hint" id="token-hint"></p>
+      <p class="feedback" id="form-status" role="status"></p>
+      <footer class="actions"><button id="cancel-instance" type="button">取消</button><button class="primary" id="save-instance" type="submit">保存</button></footer>
+    </form>
+  </dialog>
+  <dialog id="remove-dialog" aria-labelledby="remove-heading">
+    <form id="remove-form">
+      <h2 id="remove-heading">移除实例</h2>
+      <p id="remove-message"></p>
+      <p class="feedback" id="remove-status" role="status"></p>
+      <footer class="actions"><button id="cancel-remove" type="button" autofocus>取消</button><button class="danger" id="confirm-remove" type="submit">移除</button></footer>
+    </form>
+  </dialog>
+</body>
+</html>

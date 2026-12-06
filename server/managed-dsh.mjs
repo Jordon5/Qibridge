@@ -28,7 +28,7 @@ export function managedDshToken(line, origin) {
   } catch { return undefined; }
 }
 
-export function createManagedDsh({ entry, port, spawnImpl = spawn, log = console.log, restartDelayMs = 2000 }) {
+export function createManagedDsh({ entry, port, spawnImpl = spawn, log = console.log, restartDelayMs = 2000, onReady = () => {} }) {
   const origin = `http://127.0.0.1:${port}`;
   const env = { ...process.env };
   delete env.DSH_TOKEN;
@@ -60,6 +60,7 @@ export function createManagedDsh({ entry, port, spawnImpl = spawn, log = console
       if (token) {
         generation = randomUUID();
         delay = restartDelayMs;
+        onReady({ origin, token, generation, pid: processRef.pid });
         log(`DSH ready on ${origin}.`);
       }
     });

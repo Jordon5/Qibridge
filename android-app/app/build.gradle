@@ -2,7 +2,8 @@ plugins { id 'com.android.application' }
 
 // Package the same built assets as the desktop console, with an early native-shell marker.
 def consolePublic = rootProject.file('../web/public')
-def consoleFiles = ['index.html', 'style.css', 'app.js', 'gsap.min.js']
+def consoleDocuments = ['index.html', 'instances.html']
+def consoleFiles = consoleDocuments + ['style.css', 'app.js', 'gsap.min.js', 'instances.css', 'instances.js']
 def consoleLicenses = rootProject.file('../vendor-licenses')
 def prepareConsoleAssets = tasks.register('prepareConsoleAssets', Sync) {
     into layout.buildDirectory.dir('generated/console-assets')
@@ -10,7 +11,7 @@ def prepareConsoleAssets = tasks.register('prepareConsoleAssets', Sync) {
     filteringCharset = 'UTF-8'
     from(consolePublic) {
         include consoleFiles
-        filesMatching('index.html') {
+        filesMatching(consoleDocuments) {
             filter { line -> line.replace('<html lang="zh-CN">', '<html lang="zh-CN" data-native-shell="android">') }
         }
         into 'console'
@@ -20,8 +21,10 @@ def prepareConsoleAssets = tasks.register('prepareConsoleAssets', Sync) {
         consoleFiles.each { name ->
             if (!new File(consolePublic, name).isFile()) throw new GradleException("Missing console asset: ${name}. Run npm run build:web from the repository root.")
         }
-        if (!new File(consolePublic, 'index.html').getText('UTF-8').contains('<html lang="zh-CN">')) {
-            throw new GradleException('The console HTML is missing the root tag used to mark the Android shell.')
+        consoleDocuments.each { name ->
+            if (!new File(consolePublic, name).getText('UTF-8').contains('<html lang="zh-CN">')) {
+                throw new GradleException("Missing Android shell root tag in ${name}")
+            }
         }
     }
 }
@@ -33,8 +36,8 @@ android {
         applicationId 'com.dsh.remote'
         minSdk 26
         targetSdk 35
-        versionCode 12
-        versionName '1.11'
+        versionCode 22
+        versionName '1.20.1'
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17

@@ -13,15 +13,24 @@ import android.webkit.*;
 import android.widget.*;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.HashMap;
 import java.util.Map;
 
 public final class MainActivity extends Activity implements TunnelService.Listener {
     private TunnelService service;
-    private boolean bound;
+    private ConnectionStore credentials;
+    private SharedPreferences nativeWorkspace;
+    private boolean bound, resumed, profileLoaded;
+    private static boolean startupReconnectAttempted;
     private EditText host, sshPort, user, password, remotePort;
-    private TextView status;
+    private CheckBox rememberConnection;
+    private TextView status, credentialStatus;
     private Button connect, disconnect;
     private WebView web;
     private View harnessPane, setupPane, workspacePane;
@@ -38,6 +47,9 @@ public final class MainActivity extends Activity implements TunnelService.Listen
     // Requests are intercepted off the UI thread.
     private volatile int tunnelPort;
     private volatile int displayedPort;
+    private volatile String storageScope = "";
+    private String workspaceUrl;
+    private boolean clearWorkspaceHistory;
     private boolean tunnelAvailable() { return tunnelPort > 0; }
     private boolean hasConnected;
     private enum WorkspacePage { IDLE, REQUESTED, LOADING, READY, FAILED }
@@ -46,11 +58,19 @@ public final class MainActivity extends Activity implements TunnelService.Listen
     private String connectionTarget, loadedTarget;
     private AlertDialog hostKeyDialog;
     private final ServiceConnection connection = new ServiceConnection() {
-        @Override public void onServiceConnected(ComponentName name, IBinder binder) { service = ((TunnelService.LocalBinder) binder).service(); service.setListener(MainActivity.this); }
+        @Override public void onServiceConnected(ComponentName name, IBinder binder) {
+            service = ((TunnelService.LocalBinder) binder).service();
+            service.setListener(MainActivity.this);
+            restoreConnectionOnOpen();
+        }
         @Override public void onServiceDisconnected(ComponentName name) { service = null; onStatus("Disconnected", 0); }
     };
     @Override public void onCreate(Bundle state) {
-        super.onCreate(state); getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE); buildUi();
+        super.onCreate(state);
+        credentials = new ConnectionStore(this);
+        nativeWorkspace = getSharedPreferences("native_workspace", MODE_PRIVATE);
+        getWindow().setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE);
+        buildUi();
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
     }
     private void buildUi() {
@@ -113,6 +133,7 @@ public final class MainActivity extends Activity implements TunnelService.Listen
                 return;
             }
             preferredHarness = engine;
+            persistWorkspaceRoute("/");
             showWorkspace();
         });
         options.addView(option, new LinearLayout.LayoutParams(-1, dp(64)));
@@ -152,7 +173,28 @@ public final class MainActivity extends Activity implements TunnelService.Listen
         host = field(card, "主机地址", "例如：10.0.0.2 或主机名", "", false, false);
         user = field(card, "SSH 用户名", "电脑的 SSH 登录用户名", "", false, false);
         password = field(card, "SSH 密码", "输入密码", "", false, true); password.setSaveEnabled(false); password.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
-        TextView privacy = label("密码仅用于本次连接，不保存在设备中。", 11, muted); card.addView(privacy); space(card, 14);
+        TextView privacy = label("连接成功后使用 Android Keystore 加密保存凭据。主动断开会暂停自动重连，取消勾选会移除保存的凭据。", 11, muted);
+        rememberConnection = new CheckBox(this);
+        rememberConnection.setText("记住 SSH 凭据并自动重连");
+        rememberConnection.setTextColor(ink);
+        rememberConnection.setOnClickListener(view -> {
+            if (!rememberConnection.isChecked()) {
+                if (service != null) {
+                    service.forgetCredentials();
+                    setCredentialStatus(service.credentialNotice());
+                } else {
+                    setCredentialStatus(credentials.forget() ? null : "无法移除已保存的连接凭据，请重试。");
+                }
+                updatePasswordHint();
+            }
+        });
+        card.addView(rememberConnection);
+        card.addView(privacy);
+        credentialStatus = label("", 12, muted);
+        credentialStatus.setVisibility(View.GONE);
+        credentialStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        card.addView(credentialStatus);
+        space(card, 14);
         LinearLayout portRow = new LinearLayout(this); portRow.setOrientation(LinearLayout.HORIZONTAL); card.addView(portRow);
         LinearLayout sshGroup = vertical(), consoleGroup = vertical(); LinearLayout.LayoutParams left = new LinearLayout.LayoutParams(0, -2, 1); left.setMarginEnd(dp(8)); portRow.addView(sshGroup, left); LinearLayout.LayoutParams right = new LinearLayout.LayoutParams(0, -2, 1); right.setMarginStart(dp(8)); portRow.addView(consoleGroup, right);
         sshPort = field(sshGroup, "SSH 端口", "22", "22", true, false); remotePort = field(consoleGroup, "控制台端口", "8787", "8787", true, false);
@@ -165,12 +207,23 @@ public final class MainActivity extends Activity implements TunnelService.Listen
         backgroundStatus = label("正在检查电池设置…", 12, muted); background.addView(backgroundStatus); space(background, 10);
         Button backgroundSettings = action("后台保活设置", false); background.addView(backgroundSettings, new LinearLayout.LayoutParams(-1, dp(44)));
         backgroundSettings.setOnClickListener(v -> { try { startActivity(new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)); } catch (ActivityNotFoundException e) { startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()))); } }); space(background, 10);
-        TextView help = label("允许后台运行可改善锁屏后的连接稳定性。保活会增加耗电；系统强制停止后需重新连接。", 11, muted); help.setLineSpacing(dp(3), 1); background.addView(help);
+        TextView help = label("允许后台运行可改善锁屏后的连接稳定性。保活会增加耗电。开启自动重连后，进程被系统停止时可重新打开应用恢复连接。", 11, muted); help.setLineSpacing(dp(3), 1); background.addView(help);
         space(page, 16); TextView footer = label("首次连接时，请核对电脑的 SSH 主机指纹。", 11, muted); footer.setGravity(Gravity.CENTER); page.addView(footer);
         password.setOnEditorActionListener((v, actionId, event) -> { if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE) { begin(); return true; } return false; });
         return scroll;
     }
-    @Override protected void onResume() { super.onResume(); if (backgroundStatus != null) { boolean unrestricted = getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName()); backgroundStatus.setText(unrestricted ? "后台状态：已不受系统电池优化限制" : "后台状态：系统电池优化仍启用，可在下方设置调整"); } }
+    @Override protected void onResume() {
+        super.onResume();
+        resumed = true;
+        boolean unrestricted = getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName());
+        backgroundStatus.setText(unrestricted ? "后台状态：已不受系统电池优化限制" : "后台状态：系统电池优化仍启用，可在下方设置调整");
+        restoreConnectionOnOpen();
+    }
+
+    @Override protected void onPause() {
+        resumed = false;
+        super.onPause();
+    }
     private View buildWorkspace() {
         LinearLayout page = new LinearLayout(this); page.setOrientation(LinearLayout.VERTICAL);
         page.setBackgroundColor(paper);
@@ -191,12 +244,15 @@ public final class MainActivity extends Activity implements TunnelService.Listen
             }
             @Override public void onPageStarted(WebView v, String url, android.graphics.Bitmap icon) {
                 if (preferredHarness == null || !isConsole(Uri.parse(url))) return;
+                workspaceUrl = url;
                 workspacePage = WorkspacePage.LOADING;
                 renderWorkspacePage();
             }
             @Override public void onPageFinished(WebView v, String url) {
-                if (workspacePage != WorkspacePage.LOADING || !isConsole(Uri.parse(url))) return;
+                if (workspacePage != WorkspacePage.LOADING || !sameDocument(url) || !isConsole(Uri.parse(url))) return;
                 workspacePage = WorkspacePage.READY;
+                if (clearWorkspaceHistory) { v.clearHistory(); clearWorkspaceHistory = false; }
+                persistWorkspaceRoute(Uri.parse(url).getEncodedPath());
                 renderWorkspacePage();
                 notifyPageOfTunnelState();
             }
@@ -236,25 +292,30 @@ public final class MainActivity extends Activity implements TunnelService.Listen
         Uri uri = request.getUrl();
         if (!isConsole(uri)) return "127.0.0.1".equals(uri.getHost()) ? consoleError(404, "Not Found") : null;
         String path = uri.getEncodedPath();
-        if (!request.isForMainFrame() && path != null && path.startsWith("/api/")) {
+        if (!request.isForMainFrame() && ConsoleRoute.isApi(path)) {
             // Keep the original HTTP origin so cookies, CSRF, and streaming use the existing API contract.
             if (tunnelPort == uri.getPort()) return null;
             return consoleError(503, "Service Unavailable");
         }
         if (!"GET".equals(request.getMethod())) return consoleError(405, "Method Not Allowed");
-        String file;
-        String mime;
-        switch (path == null ? "" : path) {
-            case "", "/", "/index.html" -> { file = "index.html"; mime = "text/html"; }
-            case "/style.css" -> { file = "style.css"; mime = "text/css"; }
-            case "/app.js" -> { file = "app.js"; mime = "text/javascript"; }
-            case "/gsap.min.js" -> { file = "gsap.min.js"; mime = "text/javascript"; }
-            default -> { return consoleError(404, "Not Found"); }
-        }
+        ConsoleRoute.Asset asset = ConsoleRoute.asset(path);
+        if (asset == null || request.isForMainFrame() != asset.document()) return consoleError(404, "Not Found");
         try {
-            return new WebResourceResponse(mime, "UTF-8", 200, "OK", CONSOLE_RESPONSE_HEADERS, getAssets().open("console/" + file));
+            return new WebResourceResponse(asset.mime(), "UTF-8", 200, "OK", CONSOLE_RESPONSE_HEADERS, openAsset(asset));
         } catch (IOException error) {
             return consoleError(500, "Internal Server Error");
+        }
+    }
+    private InputStream openAsset(ConsoleRoute.Asset asset) throws IOException {
+        InputStream input = getAssets().open("console/" + asset.file());
+        if (!"index.html".equals(asset.file())) return input;
+        try (input; ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            byte[] chunk = new byte[4096];
+            int length;
+            while ((length = input.read(chunk)) != -1) output.write(chunk, 0, length);
+            String html = new String(output.toByteArray(), StandardCharsets.UTF_8).replace(
+                    "data-native-shell=\"android\"", "data-native-shell=\"android\" data-console-scope=\"" + storageScope + "\"");
+            return new ByteArrayInputStream(html.getBytes(StandardCharsets.UTF_8));
         }
     }
     private WebResourceResponse consoleError(int status, String reason) {
@@ -265,19 +326,81 @@ public final class MainActivity extends Activity implements TunnelService.Listen
             if (mainFrame) { ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(web.getWindowToken(), 0); showSetup(); }
             return true;
         }
-        return !isConsole(uri);
+        if (!isConsole(uri)) return true;
+        ConsoleRoute.Asset asset = ConsoleRoute.asset(uri.getEncodedPath());
+        return mainFrame && (asset == null || !asset.document());
     }
+    private void restoreConnectionOnOpen() {
+        if (!resumed || service == null || profileLoaded) return;
+        profileLoaded = true;
+        boolean tryAutomatic = !startupReconnectAttempted && credentials.autoReconnectEnabled();
+        startupReconnectAttempted = true;
+        rememberConnection.setChecked(credentials.hasProfile());
+        updatePasswordHint();
+        ConnectionStore.Profile profile = readSavedProfile();
+        if (profile == null) return;
+        host.setText(profile.host());
+        sshPort.setText(Integer.toString(profile.sshPort()));
+        user.setText(profile.user());
+        remotePort.setText(Integer.toString(profile.remotePort()));
+        if (tryAutomatic && service.isIdle()) beginConnection(profile, true);
+    }
+
+    private ConnectionStore.Profile readSavedProfile() {
+        try {
+            return credentials.read();
+        } catch (Exception ignored) {
+            setCredentialStatus("无法读取已保存的 SSH 凭据，请重新输入密码，或取消勾选以移除凭据。");
+            return null;
+        }
+    }
+
+    private void setCredentialStatus(String message) {
+        credentialStatus.setText(message);
+        credentialStatus.setVisibility(message == null ? View.GONE : View.VISIBLE);
+    }
+
+    private void updatePasswordHint() {
+        password.setHint(credentials.hasProfile() ? "留空以使用此连接的已保存密码" : "输入密码");
+    }
+
     private void begin() {
         if (service == null) { status.setText("服务尚未准备好，请稍后再试。"); return; }
-        if (!connect.isEnabled()) return;
-        if (!required(host, "请输入主机地址") || !required(user, "请输入 SSH 用户名") || !required(password, "请输入 SSH 密码")) return;
-        int sp = port(sshPort), rp = port(remotePort); if (sp == 0 || rp == 0) return;
-        String hostname = host.getText().toString().trim(), username = user.getText().toString().trim(), secret = password.getText().toString(); password.setText("");
+        if (!connect.isEnabled() || !service.isIdle()) return;
+        if (!required(host, "请输入主机地址") || !required(user, "请输入 SSH 用户名")) return;
+        int sp = port(sshPort), rp = port(remotePort);
+        if (sp == 0 || rp == 0) return;
+        String hostname = host.getText().toString().trim();
+        String username = user.getText().toString().trim();
+        String secret = password.getText().toString();
+        ConnectionStore.Profile profile = new ConnectionStore.Profile(hostname, sp, username, secret, rp);
+        if (secret.isEmpty() && rememberConnection.isChecked()) {
+            ConnectionStore.Profile saved = readSavedProfile();
+            if (saved != null && saved.target().equals(profile.target())) profile = saved;
+        }
+        if (profile.password().trim().isEmpty()) {
+            required(password, "请输入 SSH 密码");
+            return;
+        }
+        password.setText("");
         ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(password.getWindowToken(), 0);
-        String target = hostname + "\n" + sp + "\n" + username + "\n" + rp;
-        targetChanged = hasConnected && (loadedTarget == null || !loadedTarget.equals(target)); connectionTarget = target;
+        beginConnection(profile, false);
+    }
+
+    private void beginConnection(ConnectionStore.Profile profile, boolean automatic) {
+        try {
+            startForegroundService(new Intent(this, TunnelService.class));
+        } catch (RuntimeException ignored) {
+            status.setText("无法启动后台连接，请重试。");
+            return;
+        }
+        String target = profile.target();
+        targetChanged = hasConnected && !target.equals(loadedTarget);
+        connectionTarget = target;
         updateWorkspaceEntry();
-        connect.setEnabled(false); startForegroundService(new Intent(this, TunnelService.class)); service.connect(hostname, sp, username, secret, rp);
+        connect.setEnabled(false);
+        setCredentialStatus(null);
+        service.connect(profile, automatic, rememberConnection.isChecked());
     }
     private boolean required(EditText field, String message) { if (!field.getText().toString().trim().isEmpty()) { field.setError(null); return true; } field.setError(message); field.requestFocus(); return false; }
     private int port(EditText field) { try { int value = Integer.parseInt(field.getText().toString()); if (value >= 1 && value <= 65535) { field.setError(null); return value; } } catch (NumberFormatException ignored) {} field.setError("端口应为 1–65535"); field.requestFocus(); return 0; }
@@ -317,10 +440,30 @@ public final class MainActivity extends Activity implements TunnelService.Listen
     private void loadWorkspacePage() {
         workspacePage = WorkspacePage.REQUESTED;
         renderWorkspacePage();
-        web.loadUrl("http://127.0.0.1:" + displayedPort + "/");
+        if (workspaceUrl == null) workspaceUrl = "http://127.0.0.1:" + displayedPort + "/";
+        web.loadUrl(workspaceUrl);
+    }
+    private void persistWorkspaceRoute(String path) {
+        if (!tunnelAvailable() || targetChanged || storageScope.isEmpty() || preferredHarness == null
+                || !ConsoleRoute.isDocumentPath(path)) return;
+        nativeWorkspace.edit().putString(storageScope + ".harness", preferredHarness)
+                .putString(storageScope + ".path", path).apply();
+    }
+
+    private void restoreWorkspaceRoute() {
+        String harness = nativeWorkspace.getString(storageScope + ".harness", null);
+        preferredHarness = "dsh".equals(harness) || "pi".equals(harness) ? harness : null;
+        String path = nativeWorkspace.getString(storageScope + ".path", null);
+        workspaceUrl = preferredHarness != null && ConsoleRoute.isDocumentPath(path)
+                ? "http://127.0.0.1:" + displayedPort + path : null;
+    }
+
+    private boolean sameDocument(String url) {
+        return workspaceUrl != null && workspaceUrl.split("#", 2)[0].equals(url.split("#", 2)[0]);
     }
     private void recordWorkspaceLoadFailure(WebResourceRequest request) {
-        if (preferredHarness == null || !request.isForMainFrame() || !isConsole(request.getUrl())) return;
+        if (preferredHarness == null || !request.isForMainFrame() || !isConsole(request.getUrl())
+                || !sameDocument(request.getUrl().toString())) return;
         workspacePage = WorkspacePage.FAILED;
         renderWorkspacePage();
     }
@@ -341,6 +484,13 @@ public final class MainActivity extends Activity implements TunnelService.Listen
     @Override protected void onStart() { super.onStart(); bound = bindService(new Intent(this, TunnelService.class), connection, BIND_AUTO_CREATE); }
     @Override protected void onStop() { if (service != null) service.setListener(null); if (hostKeyDialog != null) { hostKeyDialog.cancel(); hostKeyDialog = null; } if (bound) { unbindService(connection); bound = false; service = null; } super.onStop(); }
     @Override protected void onDestroy() { if (web != null) web.destroy(); super.onDestroy(); }
+    private static String scopeFor(String target) {
+        if (target == null) return "";
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(target.getBytes(StandardCharsets.UTF_8));
+            return android.util.Base64.encodeToString(digest, android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP | android.util.Base64.NO_PADDING);
+        } catch (NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
+    }
     @Override public void onStatus(String text, int port) {
         if (text.startsWith("Disconnected") && hostKeyDialog != null) { hostKeyDialog.dismiss(); hostKeyDialog = null; }
         connect.setEnabled(port == 0 && text.startsWith("Disconnected"));
@@ -353,14 +503,20 @@ public final class MainActivity extends Activity implements TunnelService.Listen
             hasConnected = true;
             displayedPort = port;
             targetChanged = false;
+            if (service != null) connectionTarget = service.connectionTarget();
             loadedTarget = connectionTarget;
             if (newTarget) {
-                preferredHarness = null;
+                storageScope = scopeFor(loadedTarget);
+                restoreWorkspaceRoute();
+                clearWorkspaceHistory = true;
                 workspacePage = WorkspacePage.IDLE;
                 web.stopLoading();
+                web.loadUrl("about:blank");
             }
-            if (preferredHarness != null) retryWorkspacePage();
-            else if (newTarget || !wasConnected) {
+            if (preferredHarness != null) {
+                if (newTarget) showWorkspace();
+                else retryWorkspacePage();
+            } else if (newTarget || !wasConnected) {
                 ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(password.getWindowToken(), 0);
                 showHarnessPicker();
             }
@@ -369,13 +525,20 @@ public final class MainActivity extends Activity implements TunnelService.Listen
             renderWorkspacePage();
         }
         if (port == 0) status.setText(text.startsWith("Reconnecting") ? "正在后台恢复连接…"
-                : text.startsWith("Connecting") ? "正在建立安全连接…" : "连接已断开，请检查连接信息后重试。");
+                : text.startsWith("Connecting") ? "正在建立安全连接…"
+                : text.contains("host key verification failed") ? "SSH 主机指纹验证失败，请核对主机后手动连接。"
+                : "连接已断开，请检查连接信息后重试。");
+        if (service != null && service.credentialNotice() != null) setCredentialStatus(service.credentialNotice());
+        updatePasswordHint();
         updateWorkspaceEntry();
         // Healthy documents retain their route, transcript and draft while the tunnel recovers.
         notifyPageOfTunnelState();
     }
     @Override public void onBackPressed() {
-        if (workspacePane.getVisibility() == View.VISIBLE || harnessPane.getVisibility() == View.VISIBLE) showSetup();
+        if (workspacePane.getVisibility() == View.VISIBLE && workspaceUrl != null
+                && ConsoleRoute.isInstance(Uri.parse(workspaceUrl).getEncodedPath())) {
+            web.loadUrl("http://127.0.0.1:" + displayedPort + "/instances/");
+        } else if (workspacePane.getVisibility() == View.VISIBLE || harnessPane.getVisibility() == View.VISIBLE) showSetup();
         else if (resumeWorkspace.getVisibility() == View.VISIBLE) continueWorkspace();
         else super.onBackPressed();
     }

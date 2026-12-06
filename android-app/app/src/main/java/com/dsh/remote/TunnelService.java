@@ -45,11 +45,20 @@ public final class TunnelService extends Service {
     private static final long INITIAL_RECONNECT_DELAY_MS = 1000;
     private static final long MAX_RECONNECT_DELAY_MS = 16000;
     private volatile int localPort;
+    private volatile String connectionTarget;
+    public String connectionTarget() { return connectionTarget; }
     private volatile String status = "Disconnected";
+    private ConnectionStore credentials;
+    private boolean rememberOnConnect;
+    private volatile String credentialNotice;
+
+    String credentialNotice() { return credentialNotice; }
+    synchronized boolean isIdle() { return status.startsWith("Disconnected"); }
     public final class LocalBinder extends Binder { public TunnelService service() { return TunnelService.this; } }
 
     @Override public void onCreate() {
         super.onCreate();
+        credentials = new ConnectionStore(this);
         getSystemService(NotificationManager.class).createNotificationChannel(
             new NotificationChannel(CHANNEL, "SSH tunnel", NotificationManager.IMPORTANCE_LOW));
     }
@@ -60,7 +69,8 @@ public final class TunnelService extends Service {
         return START_NOT_STICKY;
     }
     private Notification notification(String text) {
-        Intent open = new Intent(this, MainActivity.class);
+        Intent open = new Intent(this, MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent content = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Intent stop = new Intent(this, TunnelService.class).setAction(STOP);
         PendingIntent action = PendingIntent.getService(this, 1, stop, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
@@ -69,7 +79,23 @@ public final class TunnelService extends Service {
             .setOngoing(true).addAction(new Notification.Action.Builder(null, "Disconnect", action).build()).build();
     }
     @Override public IBinder onBind(Intent intent) { return binder; }
-    public void setListener(Listener value) { listener = value; if (value != null) value.onStatus(status, localPort); }
+    public synchronized void setListener(Listener value) { listener = value; if (value != null) value.onStatus(status, localPort); }
+
+    synchronized void forgetCredentials() {
+        rememberOnConnect = false;
+        credentialNotice = credentials.forget() ? null : "无法移除已保存的连接凭据，请重试。";
+    }
+
+    private void saveCredentials(ConnectionStore.Profile profile) {
+        try {
+            if (credentials.save(profile)) return;
+        } catch (Exception ignored) {
+            // Storage failures are reported without including the endpoint or password.
+        }
+        credentials.suspendAutoReconnect();
+        credentialNotice = "连接已建立，但无法保存凭据，自动重连未启用。";
+    }
+
     private void publish(String text, int port) {
         status = text; localPort = port;
         final int publishedGeneration = generation;
@@ -81,8 +107,21 @@ public final class TunnelService extends Service {
                 getSystemService(NotificationManager.class).notify(1, notification(status));
         });
     }
-    public synchronized void connect(String host, int sshPort, String user, String password, int remotePort) {
-        if (session != null || !status.startsWith("Disconnected")) return;
+    synchronized void connect(ConnectionStore.Profile profile, boolean automatic, boolean remember) {
+        if (session != null || !isIdle()) return;
+        credentialNotice = null;
+        if (automatic && !credentials.autoReconnectEnabled()) {
+            stopSelf();
+            return;
+        }
+        if (!automatic && !credentials.suspendAutoReconnect()) {
+            credentialNotice = "无法更新自动重连设置，请重试。";
+            publish("Disconnected", 0);
+            stopSelf();
+            return;
+        }
+        rememberOnConnect = !automatic && remember;
+        connectionTarget = profile.target();
         final int attempt = ++generation;
         try {
             startForeground(1, notification("正在连接，后台连接保护已启用"));
@@ -103,10 +142,11 @@ public final class TunnelService extends Service {
                 try {
                     holdConnectionResources(attempt);
                     JSch ssh = new JSch();
-                    ssh.setHostKeyRepository(new PinnedKeys(host, sshPort, attempt, hostKeyRejected));
-                    candidate = ssh.getSession(user, host, sshPort);
+                    ssh.setHostKeyRepository(new PinnedKeys(profile.host(), profile.sshPort(), attempt,
+                            automatic || established, hostKeyRejected));
+                    candidate = ssh.getSession(profile.user(), profile.host(), profile.sshPort());
                     candidate.setConfig("StrictHostKeyChecking", "yes");
-                    candidate.setPassword(password);
+                    candidate.setPassword(profile.password());
                     candidate.setServerAliveInterval(15000);
                     candidate.setServerAliveCountMax(3);
                     synchronized (this) {
@@ -116,13 +156,17 @@ public final class TunnelService extends Service {
                     candidate.connect(30000);
                     int port;
                     try {
-                        port = candidate.setPortForwardingL("127.0.0.1", remotePort, "127.0.0.1", remotePort);
+                        port = candidate.setPortForwardingL("127.0.0.1", profile.remotePort(), "127.0.0.1", profile.remotePort());
                     } catch (JSchException e) {
                         failure = "Disconnected: local forwarding failed; the console port may be in use.";
                         throw e;
                     }
                     synchronized (this) {
                         if (attempt != generation) return;
+                        if (rememberOnConnect) {
+                            rememberOnConnect = false;
+                            saveCredentials(profile);
+                        }
                         established = true;
                         failure = "Disconnected";
                         publish("Connected", port);
@@ -174,6 +218,12 @@ public final class TunnelService extends Service {
         worker.start();
     }
     public synchronized void disconnect() {
+        credentialNotice = credentials.suspendAutoReconnect() ? null : "连接已断开，但无法关闭自动重连，请重试。";
+        closeTunnel();
+    }
+
+    private synchronized void closeTunnel() {
+        rememberOnConnect = false;
         ++generation;
         Thread oldWorker = worker; worker = null;
         if (oldWorker != null) oldWorker.interrupt();
@@ -183,14 +233,15 @@ public final class TunnelService extends Service {
         publish("Disconnected", 0);
         stopForeground(true); stopSelf();
     }
-    @Override public void onDestroy() { disconnect(); super.onDestroy(); }
+    @Override public void onDestroy() { closeTunnel(); super.onDestroy(); }
 
     private final class PinnedKeys implements HostKeyRepository {
         private final String endpoint, prefKey;
         private final int attempt;
+        private final boolean requirePin;
         private final AtomicBoolean rejected;
-        PinnedKeys(String host, int port, int attempt, AtomicBoolean rejected) throws Exception {
-            endpoint = host + ":" + port; this.attempt = attempt; this.rejected = rejected;
+        PinnedKeys(String host, int port, int attempt, boolean requirePin, AtomicBoolean rejected) throws Exception {
+            endpoint = host + ":" + port; this.attempt = attempt; this.requirePin = requirePin; this.rejected = rejected;
             prefKey = Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest(endpoint.getBytes("UTF-8")), Base64.NO_WRAP);
         }
         @Override public int check(String host, byte[] key) {
@@ -203,6 +254,10 @@ public final class TunnelService extends Service {
                     if (stored.equals(algorithm + " " + fingerprint)) return OK;
                     rejected.set(true);
                     return CHANGED;
+                }
+                if (requirePin) {
+                    rejected.set(true);
+                    return NOT_INCLUDED;
                 }
                 CountDownLatch latch = new CountDownLatch(1);
                 AtomicBoolean accepted = new AtomicBoolean(false);

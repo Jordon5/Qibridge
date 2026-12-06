@@ -288,6 +288,31 @@ test('approval transport delegates invisible/unrelated requests and replies only
   } finally { client.close(); }
 });
 
+test('live user questions require opt-in and accept one answer on their original peer', async () => {
+  const { client, calls, sockets } = protocolClient();
+  const question = eventId => ({ type: 'waterfall', event: 'user-questions/request', eventId, agentId: 'a', request: {
+    questions: [{ id: 'q', question: 'Choose', options: [{ label: 'A' }, { label: 'B' }] }]
+  } });
+  try {
+    await client.interactions(); await flush();
+    sockets[0].item(question('old-client')); await flush();
+    assert.equal(calls.at(-1).args.outcome.kind, 'next');
+    await client.interactions({ questions: true }); await flush();
+    sockets[0].item(question('live'));
+    assert.deepEqual((await client.interactions()).pending, []);
+    assert.equal((await client.interactions({ questions: true })).pending[0]?.eventId, 'live');
+    await assert.rejects(client.decide('live', 'allowed-once'), { status: 409 });
+    await assert.rejects(client.answerInteraction('live', { answers: [{ id: 'q', selected: ['other'] }] }), { status: 400 });
+    const answer = { answers: [{ id: 'q', selected: ['B'] }] };
+    await client.answerInteraction('live', answer);
+    assert.deepEqual(calls.at(-1).args.outcome, { kind: 'result', value: answer });
+    await assert.rejects(client.answerInteraction('live', answer), { status: 409 });
+    sockets[0].item(question('expired'));
+    sockets[0].item({ type: 'cancel', eventId: 'expired' });
+    await assert.rejects(client.answerInteraction('expired', answer), { status: 409 });
+  } finally { client.close(); }
+});
+
 test('heartbeat expiration delegates pending requests and disconnect invalidates generation', async () => {
   const fixture = protocolClient({ heartbeatMs: 25 });
   const { client, event, calls, sockets } = fixture;

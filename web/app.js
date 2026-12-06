@@ -1,5 +1,9 @@
 'use strict';
 const $ = id => document.getElementById(id);
+const instancePath = /^\/dsh\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=\/)/.exec(globalThis.location?.pathname || '')?.[0] || '';
+const consoleScope = document.documentElement?.getAttribute?.('data-console-scope') || '';
+const instanceStorageKey = key => key + (consoleScope ? `:${consoleScope}` : '') + (instancePath ? `:${instancePath}` : '');
+const eventSource = path => new EventSource(instancePath + path);
 const state = { csrf: null, sessions: [], selected: null, connected: false, loading: false, timer: null, generation: 0, historyRequest: 0, drafts: new Map(), records: [], older: [], cursor: null, beforeSeq: null, hasMore: false, paging: false, queue: [], models: [], permissions: [], dialog: null, interactionsRequest: 0, interactionPending: null, interactionBusy: new Set(), cancelling: new Set(), pollBusy: false, historyAbort: null, interactionAbort: null, feed: null, feedGeneration: 0, feedHealthy: false, feedOpenedAt: 0, assistantRevision: 0, live: null, projectionSeq: -1, projectionValues: {}, sessionsBusy: false, pollTicket: null };
 state.navigationTrail = []; state.knownLabels = new Map(); state.navigationPending = false;
 state.workspaces = { items: [], request: 0, epoch: 0, drafts: new Map(), operations: new Map(), open: false };
@@ -41,7 +45,7 @@ const api = {
     if (nativeShell() && state.tunnelOnline === false) throw connectionInterrupted();
     const current = () => epoch === state.connectionEpoch;
     let response;
-    try { response = await fetch(path, { credentials: 'same-origin', cache: 'no-store', ...fetchOptions }); }
+    try { response = await fetch(instancePath + path, { credentials: 'same-origin', cache: 'no-store', ...fetchOptions }); }
     catch (error) { if (!current()) throw connectionInterrupted(); throw error; }
     if (!current()) throw connectionInterrupted();
     const timing=response.headers?.get?.('server-timing')?.match(/(?:^|,)\s*console;dur=([0-9.]+)/);
@@ -51,6 +55,10 @@ const api = {
     let data;
     try { data = await response.json(); } catch { if (!current()) throw connectionInterrupted(); const error = new Error(`服务器返回了无效数据（${response.status}）`); error.uncertain = true; throw error; }
     if (!current()) throw connectionInterrupted();
+    if (!response.ok && instancePath && response.status === 404 && data?.error?.code === 'instance_expired') {
+      window.location.replace('/instances/?expired=1');
+      throw connectionInterrupted();
+    }
     if (!response.ok) { const error = new Error(data?.error?.message || `请求失败（${response.status}）`); error.status = response.status; error.code = data?.error?.code; throw error; }
     return data;
   },
@@ -78,17 +86,101 @@ const api = {
     return pending;
   },
   history(id, signal) { return this.request(`/api/sessions/${encodeURIComponent(id)}/history`, { signal }); },
-  async post(path, body) {
+  async post(path, body, { preserveCsrf = false, operationId, executionId } = {}) {
     if (!state.csrf) throw new Error('连接已失效，请先重新连接');
-    try { return await this.request(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf }, body: JSON.stringify(body) }); }
-    catch (error) { if (error.status === 403 || error.status === 401) { state.csrf = null; } if (!error.status || error.status >= 500) error.uncertain = true; throw error; }
+    try { return await this.request(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf, ...(operationId ? { 'X-Qibridge-Operation': operationId, 'X-Qibridge-Execution': executionId } : {}) }, body: JSON.stringify(body) }); }
+    catch (error) { if (!preserveCsrf && (error.status === 403 || error.status === 401)) { state.csrf = null; } if (!error.status || error.status >= 500) error.uncertain = true; throw error; }
   },
   async write(id, action, body) {
-    const result = await this.post(`/api/sessions/${encodeURIComponent(id)}/${action}`, body);
+    const result = await submitTrackedWrite(`/api/sessions/${encodeURIComponent(id)}/${action}`, body, id, action);
     if (result?.accepted !== true) { const error = new Error('服务器未确认操作结果'); error.uncertain = true; throw error; }
     return result;
   }
 };
+function readDeviceState(key) {
+  if (!nativeShell() || !consoleScope) return null;
+  try { return JSON.parse(localStorage.getItem(instanceStorageKey(key))); } catch { return null; }
+}
+function writeDeviceState(key, value) {
+  if (!nativeShell() || !consoleScope) return;
+  try { localStorage.setItem(instanceStorageKey(key), JSON.stringify(value)); } catch {}
+}
+const savedWrites = readDeviceState('dsh.pendingWrites');
+const pendingWrites = new Map((Array.isArray(savedWrites) ? savedWrites : [])
+  .filter(row => typeof row?.id === 'string' && typeof row?.session === 'string').map(row => [row.id, row]));
+function savePendingWrites() { writeDeviceState('dsh.pendingWrites', [...pendingWrites.values()].slice(-50)); }
+function receiptOutcome(receipt) {
+  if (receipt?.state === 'confirmed') return 'confirmed';
+  if (['not_sent', 'rejected'].includes(receipt?.state)) return 'rejected';
+  return 'unknown';
+}
+async function draftFingerprint(text) {
+  if (typeof text !== 'string' || !globalThis.crypto?.subtle) return null;
+  const bytes = new TextEncoder().encode(text.trim());
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+async function clearConfirmedDraft(entry) {
+  if (entry.action !== 'prompt' || !entry.draftFingerprint) return;
+  const prompt = $('prompt');
+  const draft = state.selected === entry.session ? prompt.value : state.drafts.get(entry.session);
+  if (await draftFingerprint(draft) !== entry.draftFingerprint) return;
+  // Leave edits made while the receipt was being fetched in place.
+  if ((state.selected === entry.session ? prompt.value : state.drafts.get(entry.session)) !== draft) return;
+  state.drafts.delete(entry.session);
+  if (state.selected === entry.session) { prompt.value = ''; resizePrompt(); }
+  saveDeviceWorkspace();
+}
+async function submitTrackedWrite(path, body, session, action) {
+  if (!nativeShell() || !consoleScope || !state.operationReceipts || session?.startsWith('pi:') || !globalThis.crypto?.randomUUID) return api.post(path, body);
+  const epoch = state.connectionEpoch;
+  const fingerprint = action === 'prompt' ? await draftFingerprint(body.text) : null;
+  if (fingerprint && [...pendingWrites.values()].some(entry => entry.session === session && entry.draftFingerprint === fingerprint)) {
+    throw Object.assign(new Error('同一条消息的发送结果待确认，请先核对会话记录。'), { uncertain: true });
+  }
+  const execution = await api.request('/api/execution');
+  if (epoch !== state.connectionEpoch || execution?.state !== 'authenticated' || !execution.generation) {
+    throw new Error('暂时无法确认 DSH 连接，操作未发送。');
+  }
+  const id = crypto.randomUUID();
+  const entry = { id, session: session || '', action, ...(fingerprint ? { draftFingerprint: fingerprint } : {}) };
+  pendingWrites.set(id, entry); savePendingWrites();
+  let result;
+  try { result = await api.post(path, body, { operationId: id, executionId: execution.generation }); }
+  catch (error) {
+    if (error.status && error.status < 500 && !error.uncertain) { pendingWrites.delete(id); savePendingWrites(); }
+    throw error;
+  }
+  const outcome = receiptOutcome(result?.receipt);
+  if (outcome === 'confirmed') await clearConfirmedDraft(entry);
+  if (outcome !== 'unknown') { pendingWrites.delete(id); savePendingWrites(); }
+  if (outcome === 'confirmed') return { accepted: true };
+  if (outcome === 'rejected') throw new Error('服务器回执确认操作未被执行。');
+  throw Object.assign(new Error('操作结果待确认，请查看会话记录。'), { uncertain: true });
+}
+async function restorePendingWrites(epoch = state.connectionEpoch) {
+  if (!state.operationReceipts || !state.connected || !pendingWrites.size) return;
+  const labels = { prompt: '发送消息', cancel: '停止任务', approval: '审批', answer: '回答' };
+  const notices = [];
+  for (const entry of [...pendingWrites.values()].reverse().slice(0, 5)) {
+    if (epoch !== state.connectionEpoch || document.hidden) return;
+    try {
+      const value = await api.request(`/api/operations/${encodeURIComponent(entry.id)}`);
+      if (epoch !== state.connectionEpoch) return;
+      const outcome = receiptOutcome(value?.receipt);
+      if (outcome === 'unknown') continue;
+      if (outcome === 'confirmed') await clearConfirmedDraft(entry);
+      if (epoch !== state.connectionEpoch) return;
+      pendingWrites.delete(entry.id);
+      const title = entry.session ? `${selectedTitle(entry.session)} · ` : '';
+      notices.push(`${title}${labels[entry.action] || '操作'}${outcome === 'confirmed' ? '已确认' : '未执行'}`);
+    } catch (error) { if (error.name === 'AbortError') return; }
+  }
+  savePendingWrites();
+  if (epoch !== state.connectionEpoch) return;
+  const uncertain = pendingWrites.size ? `还有 ${pendingWrites.size} 项操作结果待确认，请核对会话记录。` : '';
+  if (notices.length || uncertain) feedback([...notices, uncertain].filter(Boolean).join('；'), 'operation-recovery');
+}
 function node(tag, className, text) { const el = document.createElement(tag); if (className) el.className = className; if (text !== undefined) el.textContent = text; return el; }
 function button(text, handler, className = '') { const el = node('button', className, text); el.type = 'button'; el.addEventListener('click', handler); return el; }
 function readable(value) { if (typeof value === 'string') return value; try { return JSON.stringify(value, null, 2) ?? ''; } catch { return '无法显示此数据'; } }
@@ -112,11 +204,11 @@ const activityLabels = { running:'运行中', error:'异常', ended:'已结束' 
 state.sessionActivity = new Map();
 state.activityInbox={pending:new Map(),ack:new Map(),status:new Map(),lastRead:0,etag:null,busy:false,lastAttempt:-Infinity};
 try{
-  const saved=JSON.parse(localStorage.getItem('dsh.activityInbox') || '{}');
+  const saved=JSON.parse(localStorage.getItem(instanceStorageKey('dsh.activityInbox')) || '{}');
   for(const row of saved.pending || [])if(typeof row?.id==='string' && ['ended','error'].includes(row.state) && typeof row.key==='string')state.activityInbox.pending.set(row.id,row);
   for(const row of saved.ack || [])if(typeof row?.id==='string' && typeof row.key==='string')state.activityInbox.ack.set(row.id,row);
 }catch{}
-function saveActivityInbox(){try{localStorage.setItem('dsh.activityInbox',JSON.stringify({pending:[...state.activityInbox.pending.values()],ack:[...state.activityInbox.ack.values()]}));}catch{}}
+function saveActivityInbox(){try{localStorage.setItem(instanceStorageKey('dsh.activityInbox'),JSON.stringify({pending:[...state.activityInbox.pending.values()],ack:[...state.activityInbox.ack.values()]}));}catch{}}
 function activityIdentity(item,activity){const key=activity?.runKey || item.runKey || (Number.isInteger(activity?.seq)?`seq:${activity.seq}`:typeof item.version==='string'?`version:${item.version}`:null);return key?`${key}:${activity?.state}`:null;}
 function rememberTerminal(item,activity){
   const id=sessionId(item);if(!id || isChildSession(id) || !['ended','error'].includes(activity?.state))return;
@@ -461,7 +553,7 @@ function updateControls() {
   $('session-summary').disabled = !state.selected;
   $('open-engine-picker').hidden = !state.piEnabled;
   $('open-engine-picker').disabled = !state.connected;
-  for (const id of ['send', 'rename-session', 'fork-session', 'queue-toggle', 'open-commands', 'open-jobs', 'open-files']) $(id).disabled = disabled;
+  for (const id of ['send', 'rename-session', 'fork-session', 'queue-toggle', 'open-commands', 'composer-commands', 'open-jobs', 'open-files']) $(id).disabled = disabled;
   // Cancellation stays available while a prompt submission is awaiting acknowledgement.
   $('stop').disabled = !state.connected || !state.selected || state.cancelling.has(state.selected);
   $('new-session').disabled = !state.connected || state.loading;
@@ -505,7 +597,7 @@ function activateEngine(engine) {
   const pickerButton = $('open-engine-picker');
   pickerButton.textContent = `切换会话引擎 · ${engineLabels[engine]}`; pickerButton.hidden = !state.piEnabled;
 }
-async function chooseEngine(engine) {
+async function chooseEngine(engine, options = {}) {
   if (!state.connected || (engine === 'pi' && !state.piEnabled)) return;
   if (!$('engine-picker').hidden) closeEnginePicker(true);
   if (engine === state.engine) return;
@@ -513,7 +605,7 @@ async function chooseEngine(engine) {
   activateEngine(engine);
   const remembered = lastEngineSession.get(engine);
   const target = remembered && state.sessions.some(item => sessionId(item) === remembered) ? remembered : sessionId(recentSessions()[0]);
-  await selectSession(target || null);
+  await selectSession(target || null, options);
 }
 $('open-engine-picker').addEventListener('click', () => openEnginePicker());
 $('choose-dsh').addEventListener('click', () => switchEngineCard('dsh', $('engine-picker')));
@@ -521,13 +613,13 @@ $('choose-pi').addEventListener('click', () => switchEngineCard('pi', $('engine-
 $('cancel-engine-picker').addEventListener('click', () => closeEnginePicker(true));
 function sessionTitle(item) { return String(item?.projections?.values?.title || item?.title || item?.name || (item?.blank ? '新会话' : '未命名会话')); }
 state.collapsedWorkspaces = new Set();
-try { const saved = JSON.parse(localStorage.getItem('dsh.collapsedWorkspaces') || '[]'); if (Array.isArray(saved)) state.collapsedWorkspaces = new Set(saved.filter(key => typeof key === 'string')); } catch {}
+try { const saved = JSON.parse(localStorage.getItem(instanceStorageKey('dsh.collapsedWorkspaces')) || '[]'); if (Array.isArray(saved)) state.collapsedWorkspaces = new Set(saved.filter(key => typeof key === 'string')); } catch {}
 function sessionActivity(item) {
   const value = item.updatedAt;
   const time = typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value) : NaN;
   return Number.isFinite(time) && time >= 0 ? time : 0;
 }
-const RECENT_SESSION_STORAGE_KEY = 'dsh.recentSessions';
+const RECENT_SESSION_STORAGE_KEY = instanceStorageKey('dsh.recentSessions');
 function readRecentSessionActivity() {
   const activity = new Map();
   try {
@@ -577,7 +669,7 @@ function renderRecentSessions() {
 }
 function toggleWorkspaceGroup(key) {
   if (state.collapsedWorkspaces.has(key)) state.collapsedWorkspaces.delete(key); else state.collapsedWorkspaces.add(key);
-  try { localStorage.setItem('dsh.collapsedWorkspaces', JSON.stringify([...state.collapsedWorkspaces])); } catch {}
+  try { localStorage.setItem(instanceStorageKey('dsh.collapsedWorkspaces'), JSON.stringify([...state.collapsedWorkspaces])); } catch {}
   renderSessions();
   for (const heading of $('sessions').querySelectorAll('button')) if (heading.dataset.workspaceKey === key) { heading.focus(); break; }
 }
@@ -1487,11 +1579,20 @@ function openFeed(resume = false) {
     closeFeed();state.live=null;renderCurrentHistory();
   }};
   const query=replay?`?replay=1${resume && view.token?'&after='+encodeURIComponent(view.token):''}`:'';
-  try { source = new EventSource(`/api/sessions/${encodeURIComponent(id)}/events${query}`); state.feed = source; state.feedOpenedAt = Date.now(); }
+  try { source = eventSource(`/api/sessions/${encodeURIComponent(id)}/events${query}`); state.feed = source; state.feedOpenedAt = Date.now(); }
   catch {if(replay){setViewPhase('paused');view.settle?.(false);}if(childView){childView.phase='error';childView.settle?.(false);}closeFeed();return;}
   const accept=message=>{if(replay && typeof message.lastEventId==='string' && message.lastEventId)view.token=message.lastEventId;};
   source.addEventListener('resumed', message=>{if(!current() || !replay || !resume)return;try{const data=JSON.parse(message.data);if(data.cursor!==view.token)throw Error('invalid resume');state.feedHealthy=true;setViewPhase('live');if(childView)childView.phase='live';feedback('');}catch{failed(false);}});
-  source.addEventListener('reset-required',()=>{if(current())paused('实时缓存已过期，当前内容仍可阅读。请点重新连接取得一次新快照。');});
+  source.addEventListener('reset-required', () => {
+    if (!current()) return;
+    if (nativeShell() && resume) {
+      closeFeed(); view.token = null; view.retry = 0;
+      if (childView) childView.snapshotStarted = false;
+      setViewPhase('recovering'); openFeed();
+      return;
+    }
+    paused('实时缓存已过期，当前内容仍可阅读。请点重新连接取得一次新快照。');
+  });
   source.addEventListener('frame', message => {
     if (!current()) return;
     try {
@@ -1630,7 +1731,7 @@ function openJobDetail(dialog, jobId) {
   $('job-output').textContent = ''; $('job-output-hint').hidden = true; $('job-stop-status').textContent = '';
   $('job-stream-status').textContent = '正在连接任务输出…'; updateJobStop(); renderJobs(dialog);
   let source; const current = () => jobsCurrent(dialog) && dialog.detailSource === source && !document.hidden;
-  try { source = new EventSource(`/api/sessions/${encodeURIComponent(dialog.id)}/jobs/${encodeURIComponent(jobId)}/events`); dialog.detailSource = source; }
+  try { source = eventSource(`/api/sessions/${encodeURIComponent(dialog.id)}/jobs/${encodeURIComponent(jobId)}/events`); dialog.detailSource = source; }
   catch { jobsStreamError(dialog, true); return; }
   source.addEventListener('frame', event => {
     if (!current()) return;
@@ -1659,7 +1760,7 @@ function reloadJobs() {
   const jobId = dialog.job?.id; closeJobStreams(dialog); dialog.rows = []; renderJobs(dialog);
   $('jobs-status').textContent = '正在加载后台任务…';
   let source; const current = () => jobsCurrent(dialog) && dialog.listSource === source && !document.hidden;
-  try { source = new EventSource(`/api/sessions/${encodeURIComponent(dialog.id)}/jobs/events`); dialog.listSource = source; }
+  try { source = eventSource(`/api/sessions/${encodeURIComponent(dialog.id)}/jobs/events`); dialog.listSource = source; }
   catch { jobsStreamError(dialog, false); return; }
   source.addEventListener('frame', event => {
     if (!current()) return;
@@ -1800,8 +1901,39 @@ function renderTaskBoard() {
   renderTaskBoardDetail(dialog);
 }
 
+// Explicit deep links take precedence over a refresh restore, and are consumed once.
+state.resumeIntent = null; state.selectionRevision = 0; state.lastSessionResume = false;
+state.locatorWrites = Promise.resolve();
+if (globalThis.location?.hash?.startsWith('#resume=')) {
+  try { state.resumeIntent = { id: decodeURIComponent(location.hash.slice(8)), revision: 0 }; }
+  catch { state.resumeIntent = { id: '', revision: 0 }; }
+  history.replaceState(history.state, '', location.pathname + location.search);
+}
+function topLevelDshSession(id) {
+  return typeof id === 'string' && sessionEngine(id) === 'dsh' && !isChildSession(id) && state.sessions.some(row => sessionId(row) === id);
+}
+function saveLastSession(id, generation) {
+  if (!state.lastSessionResume || !topLevelDshSession(id)) return;
+  state.locatorWrites = state.locatorWrites.catch(() => {}).then(async () => {
+    if (state.selected !== id || state.generation !== generation || !state.lastSessionResume || !topLevelDshSession(id)) return;
+    try { await api.post('/api/last-session', { sessionId: id }, { preserveCsrf: true }); }
+    catch { if (state.selected === id && state.generation === generation) feedback('会话已打开，但未能保存上次会话入口；重新选择会话可重试。'); }
+  });
+}
+async function resumeExplicitSession(current) {
+  const intent = state.resumeIntent;
+  if (!intent || intent.revision !== state.selectionRevision) return false;
+  if (!state.lastSessionResume) { feedback('当前工作台未启用上次会话恢复。'); return true; }
+  if (!topLevelDshSession(intent.id)) { feedback('原会话已不存在或不在当前工作台目录中；可选择其他会话，或重新连接后重试。'); return true; }
+  const loaded = await selectSession(intent.id, { resumeIntent: intent });
+  if (!current() || state.resumeIntent !== intent) return true;
+  if (loaded) state.resumeIntent = null;
+  else feedback('无法恢复原会话，请重新连接后重试，或选择其他会话。');
+  return true;
+}
 function resizePrompt() { const prompt = $('prompt'); prompt.style.height = 'auto'; prompt.style.height = `${Math.min(prompt.scrollHeight, 160)}px`; positionTools(); }
 async function selectSession(id, options = {}) {
+  if (!options.resumeIntent) { state.selectionRevision++; state.resumeIntent = null; }
   if (nativeShell() && state.tunnelOnline === false) {
     if (id === state.selected) closeSidebar();
     else feedback('连接恢复后可打开其他会话。');
@@ -1832,9 +1964,44 @@ async function selectSession(id, options = {}) {
   const generation = state.generation;
   if(isChildSession(id))beginChildVisit(id);
   void loadInteractions();
-  try { if (await loadHistory(id)) { jumpToLatest(); if (generation === state.generation) {revealSurface('session', $('conversation'));return true;} }return false; } catch (error) { if (generation === state.generation) showError(error);return false; }
+  try { if (await loadHistory(id)) { if (generation === state.generation) {
+      if (Number.isFinite(options.scroll)) { $('conversation').scrollTop = Math.max(0, options.scroll); updateJumpLatest(); }
+      else jumpToLatest();
+      saveDeviceWorkspace(); revealSurface('session', $('conversation'));if (options.rememberLastSession !== false) saveLastSession(id, generation);return true;} }return false; } catch (error) { if (generation === state.generation) showError(error);return false; }
   finally { if (generation === state.generation) { state.navigationPending = false; updateControls(); } }
 }
+function saveDeviceWorkspace() {
+  if (!nativeShell() || !consoleScope || !state.selected) return;
+  const root = $('conversation');
+  const drafts = [...state.drafts].filter(([, value]) => value).slice(-20).map(([id, value]) => [id, value.slice(0, 32000)]);
+  const current = $('prompt').value;
+  const otherDrafts = drafts.filter(([id]) => id !== state.selected);
+  writeDeviceState('dsh.workspace', {
+    id: state.selected,
+    drafts: [...otherDrafts, [state.selected, current.slice(0, 32000)]],
+    scroll: root.scrollHeight - root.scrollTop - root.clientHeight <= 100 ? null : root.scrollTop
+  });
+}
+function restoreDeviceWorkspace() {
+  if (state.deviceWorkspaceRestored) return null;
+  state.deviceWorkspaceRestored = true;
+  const saved = readDeviceState('dsh.workspace');
+  if (typeof saved?.id !== 'string' || !state.sessions.some(row => sessionId(row) === saved.id)) return null;
+  for (const row of Array.isArray(saved.drafts) ? saved.drafts : []) {
+    if (Array.isArray(row) && typeof row[0] === 'string' && typeof row[1] === 'string' && !state.drafts.has(row[0])) state.drafts.set(row[0], row[1]);
+  }
+  return saved;
+}
+function storePageRefresh() {
+  if (state.selected) state.drafts.set(state.selected, $('prompt').value);
+  sessionStorage.setItem(instanceStorageKey('dsh.pageRefresh'), JSON.stringify({ selected: state.selected, drafts: [...state.drafts], savedAt: Date.now() }));
+}
+window.addEventListener?.('pagehide', () => {
+  if (nativeShell() && (state.selected || state.drafts.size)) {
+    try { storePageRefresh(); } catch {}
+    saveDeviceWorkspace();
+  }
+});
 function refreshPage() {
   if (state.selected) state.drafts.set(state.selected, $('prompt').value);
   // A tunnel can drop after a successful probe. Keep the native document alive
@@ -1847,14 +2014,14 @@ function refreshPage() {
     }
     return reconnect();
   }
-  try { sessionStorage.setItem('dsh.pageRefresh', JSON.stringify({ selected: state.selected, drafts: [...state.drafts], savedAt: Date.now() })); }
+  try { storePageRefresh(); }
   catch { feedback('无法暂存草稿，请先复制草稿后再刷新。'); closeTools(); return; }
   window.location.reload();
 }
 function restorePageRefresh() {
   if (state.refreshRestored) return null; state.refreshRestored = true;
   try {
-    const raw = sessionStorage.getItem('dsh.pageRefresh'); sessionStorage.removeItem('dsh.pageRefresh');
+    const raw = sessionStorage.getItem(instanceStorageKey('dsh.pageRefresh')); sessionStorage.removeItem(instanceStorageKey('dsh.pageRefresh'));
     if (!raw) return null; const saved = JSON.parse(raw);
     if (!saved || typeof saved.savedAt !== 'number' || Date.now() - saved.savedAt > 600000 || !Array.isArray(saved.drafts)) return null;
     for (const row of saved.drafts) if (Array.isArray(row) && typeof row[0] === 'string' && typeof row[1] === 'string') state.drafts.set(row[0], row[1]);
@@ -1864,6 +2031,23 @@ function restorePageRefresh() {
 async function connect(epoch = state.connectionEpoch) {
   const current = () => epoch === state.connectionEpoch && !(nativeShell() && state.tunnelOnline === false);
   const bootstrap = await api.bootstrap(); if (!current()) return; if (typeof bootstrap.csrfToken !== 'string' || !bootstrap.csrfToken) throw new Error('无法取得连接凭据'); state.csrf = bootstrap.csrfToken;state.streamReplay=bootstrap.streamReplay===true;state.sessionStatusSupported=bootstrap.sessionStatus===true;state.activityInbox.etag=null;state.activityInbox.lastAttempt=-Infinity;
+  const instanceLink = $('manage-dsh-instances');
+  if (nativeShell() && !instancePath && bootstrap.instancesOnly && bootstrap.dshInstances) {
+    window.location.replace('/instances/');
+    return;
+  }
+  if (instanceLink) {
+    instanceLink.hidden = !bootstrap.dshInstances && !bootstrap.dshInstanceName && !instancePath;
+    if (nativeShell()) instanceLink.removeAttribute('target');
+    if (bootstrap.dshInstanceName) {
+      instanceLink.textContent = `DSH 实例 · ${bootstrap.dshInstanceName}`;
+      instanceLink.removeAttribute('target');
+      instanceLink.title = '打开 DSH 实例管理';
+      document.title = `${bootstrap.dshInstanceName} · 栖桥`;
+    }
+  }
+  state.lastSessionResume = bootstrap.lastSessionResume === true;
+  state.operationReceipts = bootstrap.operationReceipts === 1;
   state.piEnabled = bootstrap.piEnabled === true;
   state.managedDshGeneration = bootstrap.managedDshGeneration;
   if (state.managedDshGeneration === null) { status(false, 'DSH 正在启动…'); return; }
@@ -1873,11 +2057,15 @@ async function connect(epoch = state.connectionEpoch) {
   await loadSessions(); if (!current()) return;void refreshSessionStatus(true);
   if (state.feedbackSource === 'refresh') feedback('');
   const restored = restorePageRefresh();
-  if (!state.selected && restored && (sessionEngine(restored) !== 'pi' || state.piEnabled)) { await selectSession(restored); if (current()) openFeed(); return; }
-  if (state.engine === 'pi' && !state.piEnabled) { await chooseEngine('dsh'); return; }
+  if (await resumeExplicitSession(current)) { if (current()) { openFeed(); void restorePendingWrites(epoch); } return; }
+  const workspace = restoreDeviceWorkspace();
+  const resume = restored || workspace?.id;
+  if (!state.selected && resume && (sessionEngine(resume) !== 'pi' || state.piEnabled)) { await selectSession(resume, { rememberLastSession: false, scroll: workspace?.id === resume ? workspace.scroll : null }); if (current()) { openFeed(); void restorePendingWrites(epoch); } return; }
+  void restorePendingWrites(epoch);
+  if (state.engine === 'pi' && !state.piEnabled) { await chooseEngine('dsh', { rememberLastSession: false }); return; }
   if (!state.engine && state.preferredHarness) {
     const piUnavailable = state.preferredHarness === 'pi' && !state.piEnabled;
-    const selecting = chooseEngine(piUnavailable ? 'dsh' : state.preferredHarness);
+    const selecting = chooseEngine(piUnavailable ? 'dsh' : state.preferredHarness, { rememberLastSession: false });
     if (piUnavailable) feedback('当前控制台未启用 pi，已打开 DSH。');
     await selecting;
     return;
@@ -2200,17 +2388,18 @@ async function clearQueue() {
   catch (error) { feedback(`清空队列未完成：${error.message}。请刷新后检查。`); }
   finally { state.loading = false; updateControls(); }
 }
-function commandCurrent(dialog) { return state.commandDialog === dialog && dialog.id === state.selected && dialog.generation === state.generation; }
+function commandCurrent(dialog) { return state.commandDialog === dialog && dialog.id === state.selected && dialog.generation === state.generation && dialog.epoch === state.connectionEpoch; }
 function commandStatus(kind, text, result) {
   $('command-status').className = kind === 'error' ? 'form-error' : `helper command-${kind}`;
   $('command-status').textContent = text; $('command-result').textContent = result || ''; $('command-result').hidden = !result;
 }
 function closeCommands() { $('command-dialog').close(); state.commandDialog = null; }
 function updateCommandControls(dialog = state.commandDialog) {
-  const locked = !dialog || dialog.loading || dialog.busy || dialog.locked;
+  const locked = !dialog || dialog.tab !== 'commands' || dialog.loading || dialog.busy || dialog.locked;
   $('execute-command').disabled = Boolean(locked || !dialog.command || !state.connected || !commandCurrent(dialog));
   $('command-input').disabled = Boolean(locked);
   for (const item of $('command-list').querySelectorAll('button')) item.disabled = Boolean(dialog?.busy || dialog?.uncertain);
+  $('skill-tab').disabled = Boolean(dialog?.busy);
 }
 function chooseCommand(dialog, command) {
   if (!commandCurrent(dialog) || dialog.busy || dialog.uncertain) return;
@@ -2220,13 +2409,66 @@ function chooseCommand(dialog, command) {
   for (const item of $('command-list').querySelectorAll('button')) item.setAttribute('aria-pressed', String(item.dataset.name === command.name));
   commandStatus('ready', `已选择 /${command.name}，点击“执行命令”才会执行。`); updateCommandControls(dialog);
   state.commandDrafts.set(dialog.id, { name: command.name, input: '' });
-  if (command.input) $('command-input').focus();
+  if (command.input && dialog.tab === 'commands') $('command-input').focus();
+}
+function filterCommandCatalog() {
+  const words = $('command-search').value.toLowerCase().replace(/^\s*\//, '').trim().split(/\s+/);
+  for (const list of ['command-list', 'skill-list']) {
+    for (const item of $(list).children) {
+      item.hidden = !words.every(word => item.dataset.search.includes(word));
+    }
+  }
+}
+function catalogChoice(list, entry, choose) {
+  const item = button('', choose, 'command-choice');
+  item.dataset.name = entry.name;
+  item.dataset.search = `${entry.name} ${entry.description}`.toLowerCase();
+  item.append(node('strong', '', `/${entry.name}`), node('span', '', entry.description));
+  $(list).append(item);
+  return item;
+}
+function insertSkill(dialog, skill) {
+  if (!commandCurrent(dialog) || !state.connected || state.loading) return;
+  const prompt = $('prompt');
+  const draft = prompt.value.trim() === '/' ? '' : prompt.value;
+  const separator = draft && !/\s$/.test(draft) ? ' ' : '';
+  prompt.value = `${draft}${separator}/${skill.name} `;
+  state.drafts.set(dialog.id, prompt.value);
+  closeCommands(); resizePrompt(); saveDeviceWorkspace(); prompt.focus();
+}
+async function showCommandCatalog(tab) {
+  const dialog = state.commandDialog;
+  if (!dialog || !commandCurrent(dialog) || dialog.busy) return;
+  dialog.tab = tab;
+  const skills = tab === 'skills';
+  $('command-panel').hidden = skills;
+  $('skill-panel').hidden = !skills;
+  $('command-tab').setAttribute('aria-pressed', String(!skills));
+  $('skill-tab').setAttribute('aria-pressed', String(skills));
+  updateCommandControls(dialog);
+  if (!skills || dialog.skillsLoading || dialog.skillsLoaded) return;
+  dialog.skillsLoading = true;
+  $('skill-status').textContent = '正在加载技能…';
+  try {
+    const catalog = await api.request(`/api/sessions/${encodeURIComponent(dialog.id)}/skills`);
+    if (!commandCurrent(dialog)) return;
+    if (!Array.isArray(catalog)) throw new Error('技能列表格式无效');
+    const entries = catalog.filter(item => typeof item?.name === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.name) && typeof item.description === 'string');
+    for (const entry of entries) catalogChoice('skill-list', entry, () => insertSkill(dialog, entry));
+    filterCommandCatalog();
+    dialog.skillsLoaded = true;
+    $('skill-status').textContent = entries.length ? '选择技能可插入消息草稿。' : '此会话暂无可用技能。';
+  } catch (error) {
+    if (commandCurrent(dialog)) $('skill-status').textContent = `无法加载技能：${error.message}。点击「技能」重试。`;
+  } finally { dialog.skillsLoading = false; }
 }
 async function openCommands() {
-  if (!state.connected || !state.selected || state.loading) return;
-  const dialog = { id: state.selected, generation: state.generation, loading: true, command: null };
+  if (!state.connected || !state.selected || state.loading || state.commandDialog) return;
+  const dialog = { id: state.selected, generation: state.generation, epoch: state.connectionEpoch, loading: true, command: null };
   state.commandDialog = dialog; $('command-list').replaceChildren(); $('command-input-field').hidden = true;
-  $('command-input').value = ''; commandStatus('loading', '正在加载命令…'); $('command-dialog').showModal(); updateCommandControls(dialog);
+  $('skill-list').replaceChildren(); $('skill-status').textContent = ''; $('command-search').value = '';
+  $('command-input').value = ''; commandStatus('loading', '正在加载命令…');
+  void showCommandCatalog('commands'); $('command-dialog').showModal();
   try {
     const catalog = await api.request(`/api/sessions/${encodeURIComponent(dialog.id)}/commands`);
     if (!commandCurrent(dialog)) return;
@@ -2234,9 +2476,10 @@ async function openCommands() {
     const commands = catalog.filter(item => typeof item?.name === 'string' && item.name && typeof item.description === 'string');
     dialog.loading = false;
     for (const command of commands) {
-      const item = button('', () => chooseCommand(dialog, command), 'command-choice'); item.dataset.name = command.name; item.setAttribute('aria-pressed', 'false');
-      item.append(node('strong', '', `/${command.name}`), node('span', '', command.description)); $('command-list').append(item);
+      const item = catalogChoice('command-list', command, () => chooseCommand(dialog, command));
+      item.setAttribute('aria-pressed', 'false');
     }
+    filterCommandCatalog();
     const draft = state.commandDrafts.get(dialog.id); const restored = commands.find(item => item.name === draft?.name);
     if (restored) { chooseCommand(dialog, restored); $('command-input').value = draft.input || ''; state.commandDrafts.set(dialog.id, draft); }
     if (draft?.locked) {
@@ -2533,7 +2776,25 @@ async function saveSessionSettings(event) {
     if (modelEdited) {
       const efforts = modelEfforts(model);
       const selected = efforts.find(effort => effort.id === effortValue) || efforts.find(effort => effort.id === model.reasoning?.defaultEffort);
-      await api.post(`${path}/model`, { provider: model.provider, model: model.model, ...(selected ? { reasoningEffort: selected.id } : {}) });
+      const requested = { provider: model.provider, model: model.model, ...(selected ? { reasoningEffort: selected.id } : {}) };
+      const matches = selection => selection?.provider === requested.provider && selection?.model === requested.model
+        && (!requested.reasoningEffort || selection.reasoningEffort === requested.reasoningEffort);
+      const receipt = await api.post(`${path}/model`, requested);
+      if (state.sessionSettings !== settings) return;
+      // The replay view can settle without rereading DSH. Read the projection
+      // directly so the model header updates without interrupting the stream.
+      let snapshot;
+      try { snapshot = await api.history(settings.id); }
+      catch {
+        if (state.sessionSettings === settings) fail(matches(receipt?.selected)
+          ? 'DSH 已确认模型选择，暂时无法读回当前模型。请重新打开会话核对。'
+          : '无法确认模型切换结果。请重新打开会话核对。');
+        return;
+      }
+      if (state.sessionSettings !== settings) return;
+      const values = snapshot?.projections?.values || snapshot?.projections;
+      if (values) updateSessionDetails(snapshot);
+      if (!values || !matches(currentSessionModel(state.projectionValues))) return fail('DSH 当前模型未确认与所选设置一致，请核对后再保存。');
       settings.initialModel = modelValue;
       settings.initialEffort = effortValue;
       modelSaved = true;
@@ -2554,6 +2815,7 @@ async function saveSessionSettings(event) {
   if (state.sessionSettings !== settings) return;
   setSessionInfoOpen(false);
   feedback('会话设置已应用。');
+  if (!preset) return;
   try { await loadHistory(settings.id); }
   catch { if (state.selected === settings.id) feedback('会话设置已应用，刷新会话后可查看。'); }
 }
@@ -2597,7 +2859,7 @@ async function resolveInteraction(item, decision, card) {
   if ((nativeShell() && (!state.connected || state.tunnelOnline === false)) || card.dataset.connectionEpoch !== String(state.connectionEpoch) || !['allowed-once', 'rejected'].includes(decision) || state.interactionBusy.has(item.eventId)) return;
   const epoch = state.connectionEpoch;
   state.interactionBusy.add(item.eventId); for (const el of card.querySelectorAll('button')) el.disabled = true;
-  try { await api.post(`/api/interactions/${encodeURIComponent(item.eventId)}`, { decision }); if (epoch !== state.connectionEpoch) return; card.replaceChildren(node('p', 'helper', decision === 'allowed-once' ? '已允许本次操作，等待 DSH 确认。' : '已拒绝，等待 DSH 确认。')); await loadInteractions(); }
+  try { await submitTrackedWrite(`/api/interactions/${encodeURIComponent(item.eventId)}`, { decision }, item.agentId, 'approval'); if (epoch !== state.connectionEpoch) return; card.replaceChildren(node('p', 'helper', decision === 'allowed-once' ? '已允许本次操作，等待 DSH 确认。' : '已拒绝，等待 DSH 确认。')); await loadInteractions(); }
   catch (error) { if (epoch === state.connectionEpoch) card.append(node('p', 'form-error', error.uncertain ? '处理结果无法确认，请刷新检查。不会自动重试授权。' : `处理失败：${error.message}`)); }
   finally { if (epoch === state.connectionEpoch) { state.interactionBusy.delete(item.eventId); for (const el of card.querySelectorAll('button')) el.disabled = false; } }
 }
@@ -2612,29 +2874,50 @@ function updateInteractionSource(label, id) {
 function refreshInteractionSources() {
   for (const [label, id] of interactionSources) updateInteractionSource(label, id);
 }
+let liveQuestionCalls = new Set(), liveQuestionCount = 0;
 function renderInteractions(items) {
-  state.messageHub.approvals = items.length; updateMessageHub();
+  const liveQuestions = items.filter(item => item.event === 'user-questions/request');
+  liveQuestionCount = liveQuestions.length;
+  liveQuestionCalls = new Set(liveQuestions.filter(item => item.request?.wait?.callId).map(item => JSON.stringify([item.agentId, item.request.wait.callId])));
+  state.messageHub.approvals = items.length - liveQuestions.length;
+  renderQuestions(state.projectionValues.userQuestions?.active || [], state.selected);
   const root = $('interactions');
-  // Preserve form edits and in-flight buttons while the pending request set is unchanged.
   const signature = JSON.stringify(items); if (root.dataset.signature === signature) return;
-  root.dataset.signature = signature; root.replaceChildren(); root.hidden = !items.length;
+  const previous = new Map([...root.children].map(card => [card.dataset.interactionSignature, card]));
+  root.dataset.signature = signature; root.hidden = !items.length;
   interactionSources.clear();
-  for (const item of items) {
-    const request = item.request || {}; const card = node('article', 'interaction-card'); card.dataset.connectionEpoch = String(state.connectionEpoch);
+  const cards = items.map(item => {
+    const identity = JSON.stringify([state.connectionEpoch, item]);
+    const existing = previous.get(identity);
+    if (existing) {
+      previous.delete(identity);
+      const source = existing.firstChild || existing.children[0];
+      interactionSources.set(source, item.agentId);
+      updateInteractionSource(source, item.agentId);
+      return existing;
+    }
+    const request = item.request || {};
+    const liveQuestion = item.event === 'user-questions/request';
+    const card = liveQuestion ? renderQuestion({ ...request, callId: item.eventId }, item.agentId, `live-question:${item.eventId}`, `/api/interactions/${encodeURIComponent(item.eventId)}`) : node('article', 'interaction-card');
+    card.dataset.interactionSignature = identity;
+    card.dataset.connectionEpoch = String(state.connectionEpoch);
     const source = node('div', 'interaction-session');
     interactionSources.set(source, item.agentId);
     updateInteractionSource(source, item.agentId);
-    card.append(source);
+    card.replaceChildren(source, ...card.children);
     if (item.event === 'approval/request') {
       card.append(node('h3', '', `等待你的审批 · ${request.toolName || '工具操作'}`), node('p', '', approvalDescription(request)), toolDetail('查看审批请求详情', request, `approval:${item.eventId}`));
       const toolCall = item.agentId === state.selected && request.callId ? [...state.records].reverse().find(record => record?.event?.type === 'tool/call' && record.event.data?.callId === request.callId) : null;
       if (toolCall) card.append(toolDetail('查看对应工具参数', toolCall.event.data.arguments, `approval-call:${item.eventId}`));
       else card.append(node('p', 'helper', '审批请求未包含完整工具参数；可在对应会话的工具记录中核对。'));
       const actions = node('div', 'interaction-actions'); actions.append(button('仅允许本次', () => resolveInteraction(item, 'allowed-once', card), 'primary'), button('拒绝', () => resolveInteraction(item, 'rejected', card))); card.append(actions);
-    } else { card.append(node('h3', '', '等待你的处理'), toolDetail('查看请求', request, item.eventId), node('p', 'helper', '此请求类型尚不支持，请在原始 DSH 界面处理。')); }
-    root.append(card);
-  }
+    } else if (!liveQuestion) { card.append(node('h3', '', '等待你的处理'), toolDetail('查看请求', request, item.eventId), node('p', 'helper', '此请求类型尚不支持，请在原始 DSH 界面处理。')); }
+    return card;
+  });
+  for (const card of previous.values()) card.dataset.stale = 'true';
+  root.replaceChildren(...cards);
 }
+
 async function loadInteractions() {
   if (document.hidden || !state.connected) return false;
   // Share slow reads instead of aborting them every poll; never let one outlive the ownership lease.
@@ -2644,15 +2927,15 @@ async function loadInteractions() {
   ticket.promise = (async () => {
     let timeout;
     const deadline = new Promise((_, reject) => { timeout = setTimeout(() => { controller.abort(); reject(new Error('请求超时')); }, 10000); });
-    try { const data = await Promise.race([api.request('/api/interactions', { signal: controller.signal,headers:state.sessionStatusSupported?{'X-Session-Status':state.activityInbox.revision || 'initial'}:{} }), deadline]); if (request !== state.interactionsRequest || document.hidden) return false; renderInteractions(Array.isArray(data.pending) ? data.pending : []);if(data.sessionStatus){adoptStatusSnapshot(data.sessionStatus);state.activityInbox.lastRead=Date.now();renderRunningSessions();renderChatStatus();} if (state.feedbackSource === 'interactions') feedback(''); return true; }
+    try { const data = await Promise.race([api.request('/api/interactions', { signal: controller.signal,headers:{'X-Qibridge-Questions':'1',...(state.sessionStatusSupported?{'X-Session-Status':state.activityInbox.revision || 'initial'}:{})} }), deadline]); if (request !== state.interactionsRequest || document.hidden) return false; renderInteractions(Array.isArray(data.pending) ? data.pending : []);if(data.sessionStatus){adoptStatusSnapshot(data.sessionStatus);state.activityInbox.lastRead=Date.now();renderRunningSessions();renderChatStatus();} if (state.feedbackSource === 'interactions') feedback(''); return true; }
     catch (error) { if (error.name === 'AbortError' || request !== state.interactionsRequest || document.hidden) return false; feedback(`本次审批检查失败：${error.message}。正在自动重试；恢复后此提醒会消失。急需处理时可查看原始 DSH。`, 'interactions'); return false; }
     finally { clearTimeout(timeout); if (state.interactionPending === ticket) { state.interactionPending = null; state.interactionAbort = null; } }
   })();
   return ticket.promise;
 }
 function renderQuestions(items, id) {
-  const root = $('questions'); const active = items.filter(item => item.state === 'open');
-  state.messageHub.questions = active.length; updateMessageHub();
+  const root = $('questions'); const active = items.filter(item => ['open', 'continued'].includes(item.state) && !liveQuestionCalls.has(JSON.stringify([id, item.callId])));
+  state.messageHub.questions = active.length + liveQuestionCount; updateMessageHub();
   const signature = JSON.stringify([id, active]); if (root.dataset.signature === signature) return;
   const previous = new Map([...root.children].filter(card => card.dataset.stale !== 'true').map(card => [card.dataset.questionSignature, card]));
   const cards = active.map(item => {
@@ -2664,7 +2947,7 @@ function renderQuestions(items, id) {
   for (const card of previous.values()) card.dataset.stale = 'true';
   root.dataset.signature = signature; root.replaceChildren(...cards); root.hidden = !active.length;
 }
-function renderQuestion(data, id, key) {
+function renderQuestion(data, id, key, endpoint) {
   const questions = Array.isArray(data?.questions) ? data.questions : []; const callId = data?.callId ?? data?.id;
   const planReview = questions.some(question => question.intent?.kind === 'plan-review');
   const card = node('article', `interaction-card${planReview ? ' plan-review' : ''}`); card.append(node('h3', '', planReview ? '计划评审' : 'DSH 需要你的回答'));
@@ -2683,17 +2966,17 @@ function renderQuestion(data, id, key) {
       const label = node('label', 'choice'); const input = node('input'); input.type = question.multi_select || question.multiSelect ? 'checkbox' : 'radio'; input.name = `${key}:${question.id}`; input.value = typeof choice === 'string' ? choice : choice.label; input.id = `${key}:${question.id}:${index}`;
       label.append(input, node('span', '', `${input.value}${choice.description ? `：${choice.description}` : ''}`)); field.append(label); inputs.push(input);
     }
-    const custom = node('input'); custom.type = 'text'; custom.placeholder = '补充回答（可选）'; custom.setAttribute('aria-label', `${question.question || question.id}：补充回答`); field.append(custom); card.append(field); fields.push({ question, inputs, custom });
+    const custom = node('input'); custom.type = 'text'; custom.placeholder = '补充回答（可选）'; custom.setAttribute('aria-label', `${question.question || question.id}：补充回答`); if (question.intent?.kind !== 'approval') field.append(custom); card.append(field); fields.push({ question, inputs, custom });
   }
   const send = button('提交回答', async () => {
-    if (card.dataset.stale === 'true') { feedback('问题或计划已更新，请阅读最新内容并重新选择后提交。'); return; }
+    if (card.dataset.stale === 'true' || (endpoint && card.dataset.connectionEpoch !== String(state.connectionEpoch))) { feedback('问题或计划已更新，请阅读最新内容并重新选择后提交。'); return; }
     const answers = fields.map(({ question, inputs, custom }) => ({ id: question.id, selected: inputs.filter(input => input.checked).map(input => input.value), ...(custom.value.trim() ? { custom: custom.value.trim() } : {}) }));
     if (fields.some(({ question }, index) => question.intent?.kind === 'plan-review' && !answers[index].selected.length)) { feedback('计划评审需要明确选择一个选项后提交。'); return; }
     if (fields.some(({ question }, index) => question.intent?.kind === 'plan-review' && answers[index].selected.includes(question.intent.approve) && answers[index].custom)) { feedback('批准计划时请清空补充回答；如需附加反馈，请选择继续规划后提交。'); return; }
     if (answers.some(answer => !answer.selected.length && !answer.custom)) { feedback('请回答每个问题后提交。'); return; }
     if (nativeShell() && (!state.connected || state.tunnelOnline === false)) return;
     const epoch = state.connectionEpoch; send.disabled = true;
-    try { await api.post(`/api/sessions/${encodeURIComponent(id)}/questions/${encodeURIComponent(callId)}`, { answers }); if (epoch === state.connectionEpoch) card.replaceChildren(node('p', 'helper', '回答已提交。')); }
+    try { await submitTrackedWrite(endpoint ?? `/api/sessions/${encodeURIComponent(id)}/questions/${encodeURIComponent(callId)}`, { answers }, id, 'answer'); if (epoch === state.connectionEpoch && card.dataset.stale !== 'true') card.replaceChildren(node('p', 'helper', '回答已提交。')); }
     catch (error) { if (epoch === state.connectionEpoch) { card.append(node('p', 'form-error', error.uncertain ? '提交结果无法确认，请刷新检查。' : error.message)); send.disabled = false; } }
   }, 'primary'); card.append(send); return card;
 }
@@ -2768,8 +3051,12 @@ $('child-prompt').addEventListener('input', saveChildDraft); $('child-delivery')
 $('prepare-child-interrupt').addEventListener('click', () => { const dialog = state.childDialog; if (dialog && !$('prepare-child-interrupt').disabled) { dialog.confirming = true; updateChildControls(); } });
 $('cancel-child-interrupt').addEventListener('click', () => { if (state.childDialog) { state.childDialog.confirming = false; updateChildControls(); } });
 $('confirm-child-interrupt').addEventListener('click', () => childWrite('interrupt'));
-$('open-commands').addEventListener('click', openCommands);
-$('close-commands').addEventListener('click', closeCommands); $('cancel-commands').addEventListener('click', closeCommands);
+for (const id of ['open-commands', 'composer-commands']) $(id).addEventListener('click', openCommands);
+$('command-tab').addEventListener('click', () => showCommandCatalog('commands'));
+$('skill-tab').addEventListener('click', () => showCommandCatalog('skills'));
+$('command-search').addEventListener('input', filterCommandCatalog);
+$('command-search').addEventListener('keydown', event => { if (event.key === 'Enter' && !event.isComposing) event.preventDefault(); });
+$('close-commands').addEventListener('click', closeCommands);
 $('command-dialog').addEventListener('cancel', () => { state.commandDialog = null; });
 $('command-form').addEventListener('submit', executeCommand);
 $('command-input').addEventListener('input', () => { const dialog = state.commandDialog; if (dialog && commandCurrent(dialog) && !dialog.locked && dialog.command) state.commandDrafts.set(dialog.id, { name: dialog.command.name, input: $('command-input').value }); });
@@ -2805,10 +3092,13 @@ $('composer').addEventListener('submit', async event => {
     if (epoch !== state.connectionEpoch) return;
     if (state.drafts.get(id) === draft && (state.selected !== id || $('prompt').value === draft)) {
       state.drafts.delete(id);
-      if (state.selected === id) { $('prompt').value = ''; resizePrompt(); }
+      if (state.selected === id) { $('prompt').value = ''; resizePrompt(); saveDeviceWorkspace(); }
     }
     try { await refreshAfterWrite(id); } catch { status(false, '消息已由服务器接受，但刷新历史失败。重新连接并查看会话，请勿重复发送。'); }
-  } catch (error) { if (epoch === state.connectionEpoch) status(false, error.uncertain ? '发送结果无法确认。请重新连接并查看会话记录，确认后再决定是否重发。' : `发送未被接受：${error.message}`); }
+  } catch (error) { if (epoch === state.connectionEpoch) {
+    if (error.uncertain && state.operationReceipts) { feedback(error.message, 'operation-recovery'); void restorePendingWrites(epoch); }
+    else status(false, error.uncertain ? '发送结果无法确认。请重新连接并查看会话记录，确认后再决定是否重发。' : `发送未被接受：${error.message}`);
+  } }
   finally { if (epoch === state.connectionEpoch) { state.loading = false; updateControls(); } }
 });
 $('stop').addEventListener('click', async () => {
@@ -2818,10 +3108,14 @@ $('stop').addEventListener('click', async () => {
   finally { if (epoch === state.connectionEpoch) { state.cancelling.delete(id); updateControls(); } }
 });
 $('prompt').addEventListener('keydown', event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && !window.matchMedia('(pointer: coarse)').matches) { event.preventDefault(); $('composer').requestSubmit(); } });
-$('prompt').addEventListener('input', event => { if (state.selected) state.drafts.set(state.selected, event.target.value); resizePrompt(); });
+$('prompt').addEventListener('input', event => {
+  if (state.selected) state.drafts.set(state.selected, event.target.value);
+  resizePrompt(); saveDeviceWorkspace();
+  if (!event.isComposing && event.target.value === '/') void openCommands();
+});
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { if(state.streamReplay){rememberChildSnapshot();setViewPhase('suspended');requestScheduler.cancelScope(state.view.scope);}else leaveChildView();stopLatency(); if (state.connected) $('status-text').textContent = '延迟未知'; closeJobStreams(); if (state.jobsDialog) { $('jobs-status').textContent = '已暂停，返回页面后重新加载。'; $('job-stream-status').textContent = '实时状态已暂停'; } closeFeed(); state.historyRequest++; state.interactionsRequest++; state.interactionAbort?.abort(); state.interactionPending = null; state.historyAbort?.abort(); if (state.csrf) api.post('/api/interactions/heartbeat', { active: false }).catch(() => {}); }
-  else { if(state.streamReplay && state.selected){if(state.view.token){setViewPhase('recovering');openFeed(true);}else{setViewPhase('paused');feedback('实时连接已暂停，请重新连接。');}}else if(state.selected && isChildSession(state.selected)){beginChildVisit(state.selected,true);loadHistory().catch(showError);}state.lastSessionPollAt = -Infinity; state.pollBusy = false; if (state.jobsDialog) reloadJobs(); poll(); }
+  if (document.hidden) { saveDeviceWorkspace(); if(state.streamReplay){rememberChildSnapshot();setViewPhase('suspended');requestScheduler.cancelScope(state.view.scope);}else leaveChildView();stopLatency(); if (state.connected) $('status-text').textContent = '延迟未知'; closeJobStreams(); if (state.jobsDialog) { $('jobs-status').textContent = '已暂停，返回页面后重新加载。'; $('job-stream-status').textContent = '实时状态已暂停'; } closeFeed(); state.historyRequest++; state.interactionsRequest++; state.interactionAbort?.abort(); state.interactionPending = null; state.historyAbort?.abort(); if (state.csrf) api.post('/api/interactions/heartbeat', { active: false }).catch(() => {}); }
+  else { if(state.streamReplay && state.selected){if(state.view.token){setViewPhase('recovering');openFeed(true);}else{const child=state.childAccess.view;if(child)child.snapshotStarted=false;setViewPhase('recovering');openFeed();}}else if(state.selected && isChildSession(state.selected)){beginChildVisit(state.selected,true);loadHistory().catch(showError);}state.lastSessionPollAt = -Infinity; state.pollBusy = false; if (state.jobsDialog) reloadJobs(); void restorePendingWrites(); poll(); }
 });
 window.addEventListener?.('offline', () => { stopLatency(); $('status-text').textContent = state.connected ? '延迟未知' : '服务不可用'; });
 window.addEventListener?.('online', () => { probeLatency(); });

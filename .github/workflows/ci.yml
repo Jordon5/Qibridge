@@ -1,0 +1,85 @@
+name: CI and delivery packages
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm test
+
+  package:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+          cache-read-only: true
+      - name: Install Android SDK packages
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - run: gradle -p android-app --no-daemon :app:lintDebug :app:assembleDebug
+      - name: Verify and package matched artifacts
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          apk=artifacts/Qibridge-Android-ci-debug.apk
+          cp android-app/app/build/outputs/apk/debug/app-debug.apk "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$apk"
+          unzip -p "$apk" assets/console/app.js | cmp - web/public/app.js
+          tar -czf artifacts/Qibridge-backend.tar.gz README.md package.json package-lock.json server web/public docs vendor-licenses
+          (cd artifacts && sha256sum Qibridge-Android-ci-debug.apk Qibridge-backend.tar.gz > SHA256SUMS)
+      - name: Smoke test the extracted backend
+        shell: bash
+        run: |
+          staging=$(mktemp -d)
+          tar -xzf artifacts/Qibridge-backend.tar.gz -C "$staging"
+          cd "$staging"
+          npm ci --omit=dev --ignore-scripts
+          QIBRIDGE_CONFIG_DIR="$staging/state" PORT=18787 node server/backend.mjs --instances-only >backend.log 2>&1 &
+          backend_pid=$!
+          trap 'kill "$backend_pid" 2>/dev/null || true' EXIT
+          if ! curl --silent --show-error --fail --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:18787/api/ping; then
+            cat backend.log >&2
+            exit 1
+          fi
+          curl --silent --show-error --fail http://127.0.0.1:18787/instances/ > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qibridge-${{ github.sha }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14

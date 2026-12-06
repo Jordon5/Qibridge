@@ -43,7 +43,8 @@ try {
 } finally { Pop-Location }
 
 $exe = Join-Path $folder 'DSH Remote Console.exe'
-& $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/out:$exe" (Join-Path $PSScriptRoot 'WindowsLauncher.cs')
+$icon = Join-Path $PSScriptRoot 'Qibridge.ico'
+& $compiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "/win32icon:$icon" "/out:$exe" (Join-Path $PSScriptRoot 'WindowsLauncher.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Launcher compilation failed.' }
 & tar.exe -a -cf $archive -C $output (Split-Path $folder -Leaf)
 if ($LASTEXITCODE -ne 0) { throw 'ZIP creation failed.' }

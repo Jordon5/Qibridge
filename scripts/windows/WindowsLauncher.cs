@@ -4,6 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -12,25 +13,33 @@ internal sealed class Launcher : Form
 {
     private readonly string root = AppDomain.CurrentDomain.BaseDirectory;
     private readonly Label status = new Label();
-    private readonly Button open = new Button();
+    private readonly Button manage = new Button();
+    private bool legacyConsole;
     private readonly Timer timer = new Timer();
+    private readonly bool instancesOnly;
+    private string installedBuild;
     private Process backend;
     private string latestLine = "";
     private bool checking;
     private bool closing;
-    private const string ConsoleUrl = "http://127.0.0.1:8787/";
+    private const int DefaultPort = 8787;
+    private const int LastManagementPort = 8799;
+    private int consolePort = DefaultPort;
+    private string ConsoleUrl { get { return "http://127.0.0.1:" + consolePort + "/"; } }
 
     [STAThread]
     private static void Main()
     {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        Application.Run(new Launcher());
+        Application.Run(new Launcher(Array.IndexOf(Environment.GetCommandLineArgs(), "--instances-only") >= 0));
     }
 
-    internal Launcher()
+    internal Launcher(bool instancesOnly)
     {
+        this.instancesOnly = instancesOnly;
         Text = "DSH 远程控制台";
+        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
         StartPosition = FormStartPosition.CenterScreen;
         AutoScaleMode = AutoScaleMode.Dpi;
         ClientSize = new Size(440, 174);
@@ -38,15 +47,15 @@ internal sealed class Launcher : Form
         MaximizeBox = false;
         Font = new Font("Microsoft YaHei UI", 10);
         status.SetBounds(20, 22, 400, 64);
-        status.Text = "正在启动控制台和 DSH…";
-        open.SetBounds(20, 108, 126, 36);
-        open.Text = "打开控制台";
-        open.Enabled = false;
-        open.Click += delegate { Process.Start(ConsoleUrl); };
+        status.Text = instancesOnly ? "正在启动 DSH 实例管理…" : "正在启动控制台和 DSH…";
+        manage.SetBounds(20, 108, 126, 36);
+        manage.Text = "打开栖桥";
+        manage.Enabled = false;
+        manage.Click += delegate { Process.Start(ConsoleUrl + "instances/"); };
         var exit = new Button { Text = "退出" };
         exit.SetBounds(154, 108, 92, 36);
         exit.Click += delegate { Close(); };
-        Controls.AddRange(new Control[] { status, open, exit });
+        Controls.AddRange(new Control[] { status, manage, exit });
         timer.Interval = 1100;
         timer.Tick += async delegate { await RefreshStatus(); };
         Shown += delegate { StartBackend(); };
@@ -57,21 +66,25 @@ internal sealed class Launcher : Form
     {
         try
         {
-            if (!CanListen(8787))
+            if (installedBuild == null)
+            {
+                using (var sha = SHA256.Create())
+                using (var source = File.OpenRead(Path.Combine(root, "app", "server", "backend.mjs")))
+                    installedBuild = BitConverter.ToString(sha.ComputeHash(source)).Replace("-", "").ToLowerInvariant();
+            }
+            if (!CanListen(consolePort))
             {
                 status.Text = "正在检查已运行的控制台…";
                 timer.Start();
                 return;
             }
             int dshPort = 3080;
-            while (dshPort <= 3099 && !CanListen(dshPort)) dshPort++;
-            if (dshPort > 3099)
-            {
-                status.Text = "3080–3099 没有空闲端口，无法启动 DSH。";
-                return;
-            }
+            bool managementOnly = instancesOnly || consolePort != DefaultPort;
+            while (!managementOnly && dshPort <= 3099 && !CanListen(dshPort)) dshPort++;
+            var mode = managementOnly || dshPort > 3099 ? "--instances-only" : "--managed";
+            if (!instancesOnly && mode == "--instances-only") mode += " --resume-only";
             var app = Path.Combine(root, "app");
-            var info = new ProcessStartInfo(Path.Combine(root, "runtime", "node.exe"), "server/backend.mjs --managed --launcher-stdin")
+            var info = new ProcessStartInfo(Path.Combine(root, "runtime", "node.exe"), "server/backend.mjs " + mode + " --launcher-stdin")
             {
                 WorkingDirectory = app,
                 UseShellExecute = false,
@@ -80,9 +93,11 @@ internal sealed class Launcher : Form
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
-            info.EnvironmentVariables.Remove("PORT");
-            info.EnvironmentVariables.Remove("PUBLIC_PORT");
+            info.EnvironmentVariables["PORT"] = consolePort.ToString();
+            info.EnvironmentVariables["PUBLIC_PORT"] = consolePort.ToString();
             info.EnvironmentVariables["DSH_PORT"] = dshPort.ToString();
+            info.EnvironmentVariables.Remove("QIBRIDGE_LEGACY_CONSOLE");
+            if (legacyConsole) info.EnvironmentVariables["QIBRIDGE_LEGACY_CONSOLE"] = "1";
             backend = new Process { StartInfo = info };
             backend.OutputDataReceived += delegate(object sender, DataReceivedEventArgs args)
             {
@@ -91,7 +106,7 @@ internal sealed class Launcher : Form
             backend.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs args)
             {
                 if (args.Data == null) return;
-                if (args.Data.Contains("EADDRINUSE")) latestLine = "8787 端口已被占用。请先退出旧的远程控制台。";
+                if (args.Data.Contains("EADDRINUSE")) latestLine = consolePort + " 端口已被占用。";
                 if (args.Data.Contains("Cannot locate DSH CLI")) latestLine = "未找到 DSH。请先安装 DSH，或设置 DSH_CLI_JS。";
             };
             backend.Start();
@@ -122,6 +137,15 @@ internal sealed class Launcher : Form
         finally { listener.Stop(); }
     }
 
+    private bool TryManagementPort()
+    {
+        if (backend != null || consolePort >= LastManagementPort) return false;
+        consolePort++;
+        timer.Stop();
+        StartBackend();
+        return true;
+    }
+
     private async Task RefreshStatus()
     {
         if (checking || closing) return;
@@ -133,7 +157,7 @@ internal sealed class Launcher : Form
                 backend.WaitForExit();
                 timer.Stop();
                 status.Text = latestLine.Length == 0 ? "控制台进程已退出，退出码 " + backend.ExitCode : latestLine;
-                open.Enabled = false;
+                manage.Enabled = false;
                 return;
             }
             var request = WebRequest.CreateHttp(ConsoleUrl + (backend == null ? "api/bootstrap" : "api/ping"));
@@ -146,28 +170,33 @@ internal sealed class Launcher : Form
                 if (closing) return;
                 bool managed = ping.Contains("\"managedDshGeneration\"");
                 bool ready = Regex.IsMatch(ping, "\"managedDshGeneration\"\\s*:\\s*\"");
-                if (backend == null)
+                manage.Enabled = Regex.IsMatch(ping, "\"buildId\"\\s*:\\s*\"" + installedBuild + "\"")
+                    && Regex.IsMatch(ping, "\"dshInstances\"\\s*:\\s*true");
+                if (!manage.Enabled)
                 {
-                    bool knownConsole = ping.Contains("\"csrfToken\"") && ping.Contains("\"streamReplay\"") && ping.Contains("\"sessionStatus\"");
-                    ready = knownConsole && (!managed || ready);
-                    status.Text = ready ? "已连接正在运行的控制台。Android 可以连接。" : knownConsole ? "已找到控制台，正在等待 DSH…" : "8787 被其他服务占用，无法启动控制台。";
+                    if (consolePort == DefaultPort)
+                        legacyConsole = ping.Contains("\"csrfToken\"") && ping.Contains("\"streamReplay\"") && ping.Contains("\"sessionStatus\"");
+                    if (TryManagementPort()) return;
+                    status.Text = consolePort + " 端口上没有可用的栖桥服务。";
+                    return;
                 }
+                if (managed && !ready)
+                    status.Text = latestLine.Length == 0 ? "栖桥已就绪，默认 DSH 正在启动。" : latestLine;
                 else
-                    status.Text = ready ? "控制台已就绪。Android 可以连接。" : (latestLine.Length == 0 ? "控制台已启动，正在等待 DSH…" : latestLine);
-                open.Enabled = ready;
+                    status.Text = "栖桥已就绪（端口 " + consolePort + "）。";
             }
         }
         catch (WebException)
         {
             if (!closing)
             {
-                open.Enabled = false;
-                if (backend == null && CanListen(8787))
+                manage.Enabled = false;
+                if (backend == null && CanListen(consolePort))
                 {
                     timer.Stop();
                     StartBackend();
                 }
-                else if (backend == null) status.Text = "8787 正被占用，暂时无法连接控制台。";
+                else if (backend == null && !TryManagementPort()) status.Text = consolePort + " 正被占用，暂时无法连接控制台。";
             }
         }
         finally { checking = false; }

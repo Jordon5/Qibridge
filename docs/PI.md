@@ -6,14 +6,15 @@
 
 pi 随服务端的 npm 依赖安装，当前锁定为 0.84.4。栖桥优先使用项目自带的 pi，也支持 npm 全局安装和 `PI_CLI` 路径覆盖。模型凭据由服务端运行栖桥的系统用户配置。客户端连接后可选择 pi，会话列表和新建操作使用当前引擎。
 
+默认从项目依赖启动 pi，并读取当前系统用户的 `~/.pi/agent/sessions`。如果需要改用 npm 全局安装的 pi，或指定另一个会话目录，可在服务端 PowerShell 中按需设置：
+
 ```powershell
 $env:PI_CLI = Join-Path (npm root -g) '@earendil-works/pi-coding-agent/dist/bundle/cli.js'
-# 可选：覆盖 pi 会话目录，默认 %USERPROFILE%\.pi\agent\sessions
-$env:PI_SESSION_ROOT = Join-Path $env:USERPROFILE '.pi/agent/sessions'
-npm start
+$env:PI_SESSION_ROOT = 'C:\path\to\pi-sessions'
+npm run start:managed
 ```
 
-启动成功后终端会打印 `pi engine enabled`；未启用或加载失败时会打印原因，DSH 部分照常工作。
+使用已有 DSH Web 实例时，按[服务端配置](BACKEND.md)设置令牌后运行 `npm start`。终端输出 `pi engine enabled` 表示栖桥已启用 pi 适配器。模型配置可用时，可在客户端的测试会话中验证发送和流式回复。
 
 ## 约定
 
@@ -21,7 +22,7 @@ npm start
 |---|---|
 | 会话标识 | pi 会话为 `pi:<pi session id>`，其余一律是 DSH 会话 |
 | 路由依据 | 后端按前缀决定引擎，不信任客户端传来的引擎字段或上游地址 |
-| 不支持的操作用 `501 unsupported` 明确拒绝，不静默降级 |
+| 不支持的操作 | 返回 `501 unsupported` |
 | 未知 pi 会话 | `404 pi_not_found`，不会新建空会话顶替 |
 | 图片与附件 | pi 首版只支持纯文字，带图请求返回 `501` |
 
@@ -49,16 +50,18 @@ npm start
 
 未验证：
 
-- 真实发送消息与模型回复的完整链路。当前 `~/.pi/agent/auth.json` 为空 `{}`，pi 侧凭据未配置，无法实跑模型；本条未做过端到端验证。
+- 真实发送消息与模型回复的完整链路，需在配置了模型凭据的测试环境中完成。
 - pi 的真机（Android）验收。
 - pi 的审批类交互（pi 无 DSH 式权限系统，需扩展拦截，尚未实现）。
 
 ## 测试
 
 ```powershell
-node pi-client.test.mjs      # 适配器：帧映射、路由、错误语义
-node engine-router.test.mjs  # 引擎路由：前缀分流、不支持能力
-node session-index.test.mjs  # 会话索引：离线元数据、异常文件
-npm run test:pi-console      # 浏览器：真实 Edge 渲染（合成后端）
-npm run verify:pi            # 端到端：真实 pi 子进程读历史（只读）
+node tests/pi-client.test.mjs
+node tests/engine-router.test.mjs
+node tests/session-index.test.mjs
+npm run test:pi-console
+npm run verify:pi
 ```
+
+回归、浏览器用例和 pi 诊断的前置条件见[测试与验收](TESTING.md#自动化验证)。

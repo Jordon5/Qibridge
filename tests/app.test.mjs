@@ -2,9 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
+import { webcrypto } from 'node:crypto';
 
 const source = await readFile(new URL('../web/public/app.js', import.meta.url), 'utf8');
-function setup({ localStorage, packagedShell = false, fetch } = {}) {
+function setup({ localStorage, packagedShell = false, scope, fetch } = {}) {
   const elements = new Map();
   const documentHandlers = {};
   let document;
@@ -23,6 +24,7 @@ function setup({ localStorage, packagedShell = false, fetch } = {}) {
   }
   document = { compatMode:'CSS1Compat', documentElement: element('document-root'), getElementById: element, createElement: tag => { const el = element(); el.tagName = tag; return el; }, hidden: false, addEventListener(name, handler) { documentHandlers[name] = handler; } };
   if (packagedShell) document.documentElement.setAttribute('data-native-shell', 'android');
+  if (scope) document.documentElement.setAttribute('data-console-scope', scope);
   const sources = [];
   class MockEventSource {
     constructor(url) { this.url = url; this.handlers = {}; this.closed = false; sources.push(this); queueMicrotask(()=>context.onEventSource?.(this)); }
@@ -72,6 +74,49 @@ test('renders safe message text and tool details while keeping reasoning collaps
   // Raw reasoning is present but must not leak into message text or tool payloads.
   assert.equal(JSON.stringify([rows[0], rows[1].children[1].children[1]]).includes('private reasoning'), false);
   assert.doesNotMatch(rows[4].children[1].textContent, /reasoning/);
+});
+
+test('native workspace restores only the same target and keeps draft and scroll', () => {
+  const data = new Map();
+  const localStorage = { getItem: key => data.get(key), setItem: (key, value) => data.set(key, value) };
+  const original = setup({ packagedShell: true, scope: 'target-a', localStorage });
+  original.run("state.selected='a'; $('prompt').value='draft'; $('conversation').scrollHeight=1000; $('conversation').scrollTop=200; saveDeviceWorkspace()");
+  const other = setup({ packagedShell: true, scope: 'target-b', localStorage });
+  other.run("state.sessions=[{id:'a'}]");
+  assert.equal(other.run('restoreDeviceWorkspace()'), null);
+  const restarted = setup({ packagedShell: true, scope: 'target-a', localStorage });
+  restarted.run("state.sessions=[{id:'a'}]");
+  assert.equal(restarted.run('restoreDeviceWorkspace().scroll'), 200);
+  assert.equal(restarted.run("state.drafts.get('a')"), 'draft');
+});
+
+test('native disconnect during submit reconciles the persisted receipt without reposting', async () => {
+  const data = new Map();
+  const localStorage = { getItem: key => data.get(key), setItem: (key, value) => data.set(key, value) };
+  const scope = 'same-target', id = 'test-operation-uuid';
+  const original = setup({ packagedShell: true, scope, localStorage });
+  original.context.crypto = { randomUUID: () => id, subtle: webcrypto.subtle };
+  original.context.TextEncoder = TextEncoder;
+  original.context.request = async path => { assert.equal(path, '/api/execution'); return { state:'authenticated', generation:'fixture-generation' }; };
+  original.context.post = async (_path, _body, { operationId, executionId }) => {
+    assert.equal(operationId, id); assert.equal(executionId, 'fixture-generation'); throw new Error('connection lost after admission');
+  };
+  original.run('state.operationReceipts=true; api.request=request; api.post=post');
+  await assert.rejects(original.run("submitTrackedWrite('/api/sessions/a/prompt',{text:'private payload'},'a','prompt')"), /connection lost/);
+  assert.doesNotMatch(data.get(`dsh.pendingWrites:${scope}`), /private payload/);
+  await assert.rejects(original.run("submitTrackedWrite('/api/sessions/a/prompt',{text:'private payload'},'a','prompt')"), /同一条消息/);
+  for (const [draft, expected] of [['private payload ', ''], ['new draft', 'new draft']]) {
+  const restored = setup({ packagedShell: true, scope, localStorage: { ...localStorage, setItem() {} } });
+  restored.context.crypto = webcrypto; restored.context.TextEncoder = TextEncoder;
+  restored.context.draft = draft;
+  restored.context.request = async path => { assert.equal(path, `/api/operations/${id}`); return { receipt: { state:'confirmed' } }; };
+  restored.context.post = () => assert.fail('reconciliation must not resend the write');
+  restored.run("state.operationReceipts=true; state.connected=true; state.selected='a'; $('prompt').value=draft; api.request=request; api.post=post");
+  await restored.run('restorePendingWrites()');
+  assert.match(restored.element('feedback').textContent, /发送消息已确认/);
+  assert.equal(restored.element('prompt').value, expected);
+  assert.equal(restored.run('pendingWrites.size'), 0);
+  }
 });
 
 test('newest history wins and stale failures are ignored', async () => {
@@ -138,8 +183,9 @@ test('session bubble edits the current model effort and permission in the same m
   const { context, element, run } = setup();
   const calls = [];
   context.request = async path => path === '/api/models' ? { groups: [{ id: 'iottepagpt', models: [{ id: 'gpt-6.1-terra', reasoning: { defaultEffort: 'medium', efforts: [{ id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }] } }] }] } : { options: [{ value: 'workspace-write', name: 'Workspace' }, { value: 'read-only', name: 'Read only' }] };
-  context.post = async (path, body) => { calls.push({ path, body }); return {}; };
-  run("state.connected=true; state.selected='chat'; state.projectionValues={modelSelection:{next:{provider:'iottepagpt',model:'gpt-6.1-terra',reasoningEffort:'medium'}}}; api.request=request; api.post=post; loadSessions=async()=>{}; loadHistory=async()=>{}; state.navigationPending=true; updateControls()");
+  context.post = async (path, body) => { calls.push({ path, body }); return { selected: body }; };
+  context.history = async () => ({ projections: { asOfSeq: 4, values: { modelSelection: { next: calls.at(-1).body } } } });
+  run("state.connected=true; state.selected='chat'; state.projectionValues={modelSelection:{next:{provider:'iottepagpt',model:'gpt-6.1-terra',reasoningEffort:'medium'}}}; api.request=request; api.post=post; api.history=history; loadSessions=async()=>{}; loadHistory=async()=>{}; state.navigationPending=true; updateControls()");
   assert.equal(element('session-summary').disabled, false);
   const opening = element('session-summary').handlers.click();
   assert.equal(element('session-info').open, true);
@@ -158,6 +204,7 @@ test('session bubble edits the current model effort and permission in the same m
   element('reasoning-select').value = 'high';
   await element('session-settings-form').handlers.submit({ preventDefault() {} });
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ path: '/api/sessions/chat/model', body: { provider: 'iottepagpt', model: 'gpt-6.1-terra', reasoningEffort: 'high' } }]);
+  assert.equal(element('session-summary-effort').textContent, 'high');
   calls.length = 0;
   await element('session-summary').handlers.click();
   element('permission-select').value = '0';
@@ -174,12 +221,35 @@ test('session bubble edits the current model effort and permission in the same m
 test('model settings send only an actual selectable reasoning effort', async () => {
   for (const value of ['high', 'invented', '']) {
     const { context, element, run } = setup(); const calls = [];
-    context.post = async (path, body) => { calls.push({ path, body }); return {}; };
-    run("state.connected=true; state.selected='a'; state.sessionSettings={id:'a'}; state.models=[{provider:'p',model:'m',reasoning:{efforts:[{id:'high',name:'High'}]}}]; api.post=post; loadHistory=async()=>{}");
+    context.post = async (path, body) => { calls.push({ path, body }); return { selected: body }; };
+    context.history = async () => ({ projections: { asOfSeq: 4, values: { modelSelection: { next: calls.at(-1).body } } } });
+    run("state.connected=true; state.selected='a'; state.sessionSettings={id:'a'}; state.models=[{provider:'p',model:'m',reasoning:{efforts:[{id:'high',name:'High'}]}}]; api.post=post; api.history=history; loadHistory=async()=>{}");
     element('model-select').value = '0'; element('reasoning-select').value = value;
     await element('session-settings-form').handlers.submit({ preventDefault() {} });
     assert.equal(calls.length, 1);
     assert.deepEqual(JSON.parse(JSON.stringify(calls[0].body)), { provider: 'p', model: 'm', ...(value === 'high' ? { reasoningEffort: 'high' } : {}) });
+  }
+});
+
+test('model selection rereads DSH with live replay intact and reports a mismatched projection', async () => {
+  for (const actual of ['new-model', 'old-model']) {
+    const { context, element, run } = setup();
+    const target = { provider: 'p', model: 'new-model' };
+    let reads = 0;
+    context.post = async path => { assert.equal(path, '/api/sessions/a/model'); return { selected: target }; };
+    context.history = async id => {
+      assert.equal(id, 'a'); reads++;
+      return { projections: { asOfSeq: 20, values: { modelSelection: { next: { provider: 'p', model: actual } } } } };
+    };
+    run("state.connected=true; state.selected='a'; state.sessionSettings={id:'a'}; state.models=[{provider:'p',model:'new-model'}]; state.streamReplay=true; state.cursor=19; state.feed={}; api.post=post; api.history=history; $('session-info').open=true");
+    element('model-select').value = '0';
+    await element('session-settings-form').handlers.submit({ preventDefault() {} });
+    assert.equal(reads, 1);
+    assert.equal(element('session-summary-model').textContent, actual);
+    assert.equal(run('state.cursor'), 19);
+    assert.equal(run('Boolean(state.feed)'), true);
+    assert.equal(element('session-info').open, actual === 'old-model');
+    if (actual === 'old-model') assert.match(element('session-settings-error').textContent, /未确认/);
   }
 });
 
@@ -817,6 +887,27 @@ test('command catalog is safe and selection only prepares descriptor input', asy
   env.element('command-list').children[1].handlers.click(); assert.equal(env.element('command-input-field').hidden, true);
   env.element('command-input').value = 'not submitted'; await submitCommand(env);
   assert.deepEqual(JSON.parse(JSON.stringify(calls[1].body)), { name: 'status' });
+});
+
+test('skill catalog failure leaves commands available and a retired session cannot populate a new picker', async () => {
+  const env = setup(); await commandSession(env);
+  const pending = deferred(); const paths = [];
+  env.context.request = async path => {
+    paths.push(path);
+    if (paths.length === 1) throw new Error('Unavailable');
+    return pending.promise;
+  };
+  env.run('api.request=request');
+  await env.element('skill-tab').handlers.click();
+  assert.match(env.element('skill-status').textContent, /Unavailable/);
+  env.element('command-tab').handlers.click();
+  assert.equal(env.element('command-panel').hidden, false);
+  assert.equal(env.element('command-list').children.length, 2);
+  const retry = env.element('skill-tab').handlers.click();
+  env.run("closeCommands(); state.selected='b'; state.generation++");
+  pending.resolve([{ name: 'other-skill', description: 'Stale skill' }]); await retry;
+  assert.deepEqual(paths, ['/api/sessions/a/skills', '/api/sessions/a/skills']);
+  assert.equal(env.element('skill-list').children.length, 0);
 });
 
 test('command semantic errors and unhandled outcomes are distinct and refresh history', async () => {

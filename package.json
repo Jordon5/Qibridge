@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node server/backend.mjs",
     "start:managed": "node server/backend.mjs --managed",
-    "test": "npm run check:web && node tests/backend.test.mjs && node tests/pi-client.test.mjs && node tests/engine-router.test.mjs && node tests/session-index.test.mjs && node tests/stream-replay.test.mjs && node tests/session-status.test.mjs && node tests/scheduler.test.mjs && node tests/app.test.mjs && node tests/image.test.mjs && node tests/commands.test.mjs && node tests/jobs.test.mjs && node tests/workspaces.test.mjs && node tests/organize.test.mjs && node tests/children.test.mjs && node tests/files.test.mjs && node tests/board.test.mjs",
+    "test": "npm run check:web && node tests/backend.test.mjs && node tests/execution-lifecycle.test.mjs && node tests/pi-client.test.mjs && node tests/engine-router.test.mjs && node tests/session-index.test.mjs && node tests/stream-replay.test.mjs && node tests/session-status.test.mjs && node tests/scheduler.test.mjs && node tests/app.test.mjs && node tests/image.test.mjs && node tests/commands.test.mjs && node tests/jobs.test.mjs && node tests/workspaces.test.mjs && node tests/organize.test.mjs && node tests/children.test.mjs && node tests/files.test.mjs && node tests/board.test.mjs",
     "build:web": "node scripts/build-web.mjs",
     "check:web": "node scripts/build-web.mjs --check",
     "test:markdown": "node tests/browser/browser-markdown.mjs",
@@ -22,6 +22,7 @@
     "test:chat-status": "node tests/browser/browser-chat-status.mjs",
     "test:global-lifecycle": "node tests/browser/browser-global-lifecycle.mjs",
     "test:pi-console": "node tests/browser/browser-pi-console.mjs",
+    "test:dsh-instances": "node tests/browser/browser-dsh-instances.mjs",
     "verify:pi": "node tests/integration/verify-pi-e2e.mjs"
   },
   "dependencies": {

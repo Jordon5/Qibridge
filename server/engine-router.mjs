@@ -21,7 +21,7 @@ export function piSessionId(sessionId) {
 const UNSUPPORTED = {
   // 明确的“本引擎不支持”，而不是实现缺失
   dshOnly: new Set([
-    'page', 'queue', 'fork', 'attachment', 'directory', 'file', 'commands', 'executeCommand',
+    'page', 'queue', 'fork', 'attachment', 'directory', 'file', 'commands', 'skills', 'executeCommand',
     'jobs', 'jobOutput', 'killJob', 'taskBoard', 'organizeSession', 'createWorkspace', 'renameWorkspace',
     'workspaces', 'agentPresets', 'permissions', 'permission', 'interactions', 'decide', 'release',
     'answerQuestions', 'promptChild', 'interruptChild'
@@ -106,7 +106,7 @@ export function createEngineRouter({ dsh, pi = null }) {
 
   // 其余方法：DSH 直接转发，pi 会话明确报 unsupported
   const dshPassthrough = [
-    'page', 'queue', 'fork', 'attachment', 'directory', 'file', 'commands', 'executeCommand',
+    'page', 'queue', 'fork', 'attachment', 'directory', 'file', 'commands', 'skills', 'executeCommand',
     'jobs', 'jobOutput', 'killJob', 'taskBoard', 'organizeSession', 'createWorkspace', 'renameWorkspace',
     'workspaces', 'agentPresets', 'permissions', 'permission', 'interactions', 'decide', 'release',
     'answerQuestions', 'promptChild', 'interruptChild'
@@ -131,6 +131,10 @@ export function createEngineRouter({ dsh, pi = null }) {
       }
       return handler(...args);
     };
+  }
+
+  for (const name of ['bindExecution', 'executionId', 'checkExecution', 'hasPendingApproval', 'hasPendingQuestion', 'pendingApprovalCount', 'answerInteraction']) {
+    if (typeof dsh[name] === 'function') router[name] = (...args) => dsh[name](...args);
   }
 
   // 生命周期监听只来自 DSH；pi 没有等价全局通道
